@@ -5,9 +5,21 @@ services:
     build: .
     privileged: true
     volumes:
-      - ./models:/opt/rkllama/models
+      - /opt/rklln/models:/opt/rkllama/models
     ports:
       # Host:Container
-      - "8080:8080"
-      - "11432:8080"
+      - "0.0.0.0:8080:8080"
+      - "0.0.0.0:11432:8080"
     restart: unless-stopped
+
+  webui:
+    container_name: rkllama-webui
+    image: nginx:alpine
+    volumes:
+      - ./webui:/usr/share/nginx/html:ro
+    ports:
+      - "0.0.0.0:8081:80"
+    depends_on:
+      - rkllama
+    restart: unless-stopped
+

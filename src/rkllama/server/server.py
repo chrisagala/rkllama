@@ -1,5 +1,5 @@
 # Import libs
-import sys, os, subprocess, resource, argparse, shutil, time, requests, json, datetime, logging
+import sys, os, subprocess, resource, argparse, shutil, time, requests, json, datetime, logging, threading
 import re
 from dotenv import load_dotenv
 from huggingface_hub import hf_hub_url, HfFileSystem
@@ -246,6 +246,55 @@ def rm_model():
 
     # os.remove(model_path)
 
+def download_thread_func(repo, file, model_name, local_filename, total_size):
+    try:
+        url = hf_hub_url(repo_id=repo, filename=file)
+        with requests.get(url, stream=True) as r, open(local_filename, "wb") as f:
+            downloaded_size = 0
+            chunk_size = 8192  # 8KB
+
+            for chunk in r.iter_content(chunk_size=chunk_size):
+                if chunk:
+                    f.write(chunk)
+                    downloaded_size += len(chunk)
+                    progress = int((downloaded_size / total_size) * 100)
+                    
+                    # Update status
+                    variables.active_downloads[model_name] = {
+                        "status": "downloading",
+                        "progress": progress,
+                        "downloaded_bytes": downloaded_size,
+                        "total_bytes": total_size,
+                        "error": None
+                    }
+            
+            # Download completed successfully
+            variables.active_downloads[model_name] = {
+                "status": "completed",
+                "progress": 100,
+                "downloaded_bytes": total_size,
+                "total_bytes": total_size,
+                "error": None
+            }
+            logger.info(f"Model {model_name} downloaded successfully.")
+
+    except Exception as download_error:
+        # Remove the file if an error occurs during download
+        if os.path.exists(local_filename):
+            try:
+                os.remove(local_filename)
+            except Exception:
+                pass
+        
+        variables.active_downloads[model_name] = {
+            "status": "failed",
+            "progress": 0,
+            "downloaded_bytes": 0,
+            "total_bytes": total_size,
+            "error": str(download_error)
+        }
+        logger.error(f"Error downloading model {model_name}: {str(download_error)}")
+
 # route to pull a model
 @app.route('/pull', methods=['POST'])
 def pull_model():
@@ -267,6 +316,30 @@ def pull_model():
         repo = f"{splitted[0]}/{splitted[1]}"
 
         try:
+            # Check if already downloading / downloaded
+            if model_name in variables.active_downloads:
+                status_info = variables.active_downloads[model_name]
+                if status_info["status"] == "downloading":
+                    yield f"Downloading {file} ({status_info['total_bytes'] / (1024**2):.2f} MB) is already running in background...\n"
+                    # We can stream the remaining progress
+                    last_progress = -1
+                    while True:
+                        if model_name not in variables.active_downloads:
+                            break
+                        info = variables.active_downloads[model_name]
+                        if info["progress"] != last_progress:
+                            last_progress = info["progress"]
+                            yield f"{last_progress}%\n"
+                        if info["status"] in ("completed", "failed"):
+                            if info["status"] == "failed":
+                                yield f"Error during download: {info['error']}\n"
+                            break
+                        time.sleep(0.5)
+                    return
+                elif status_info["status"] == "completed":
+                    yield "100%\n"
+                    return
+
             # Use Hugging Face HfFileSystem to get the file metadata
             fs = HfFileSystem()
             file_info = fs.info(repo + "/" + file)
@@ -283,31 +356,42 @@ def pull_model():
             # Define a file to download
             local_filename = os.path.join(model_dir, file)
 
-            # Create fonfiguration file for model
+            # Create configuration file for model
             create_modelfile(huggingface_path=repo, From=file, model_name=model_name)
 
             yield f"Downloading {file} ({total_size / (1024**2):.2f} MB)...\n"
 
-            try:
-                # Download the file with progress
-                url = hf_hub_url(repo_id=repo, filename=file)
-                with requests.get(url, stream=True) as r, open(local_filename, "wb") as f:
-                    downloaded_size = 0
-                    chunk_size = 8192  # 8KB
+            # Initialize status
+            variables.active_downloads[model_name] = {
+                "status": "downloading",
+                "progress": 0,
+                "downloaded_bytes": 0,
+                "total_bytes": total_size,
+                "error": None
+            }
 
-                    for chunk in r.iter_content(chunk_size=chunk_size):
-                        if chunk:
-                            f.write(chunk)
-                            downloaded_size += len(chunk)
-                            progress = int((downloaded_size / total_size) * 100)
-                            yield f"{progress}%\n"
+            # Start background thread
+            t = threading.Thread(
+                target=download_thread_func,
+                args=(repo, file, model_name, local_filename, total_size),
+                daemon=True
+            )
+            t.start()
 
-            except Exception as download_error:
-                # Remove the file if an error occurs during download
-                if os.path.exists(local_filename):
-                    os.remove(local_filename)
-                yield f"Error during download: {str(download_error)}\n"
-                return
+            # Stream progress to this client
+            last_progress = -1
+            while True:
+                if model_name not in variables.active_downloads:
+                    break
+                info = variables.active_downloads[model_name]
+                if info["progress"] != last_progress:
+                    last_progress = info["progress"]
+                    yield f"{last_progress}%\n"
+                if info["status"] in ("completed", "failed"):
+                    if info["status"] == "failed":
+                        yield f"Error during download: {info['error']}\n"
+                    break
+                time.sleep(0.5)
 
         except Exception as e:
             yield f"Error: {str(e)}\n"
@@ -316,6 +400,23 @@ def pull_model():
     is_ollama_request = request.path.startswith('/api/')
     content_type = 'application/x-ndjson' if is_ollama_request else 'text/plain'
     return Response(generate_progress(), content_type=content_type)
+
+# routes to check pull progress
+@app.route('/pull/progress', methods=['GET'])
+@app.route('/api/pull/progress', methods=['GET'])
+def pull_progress():
+    model_name = request.args.get('model', request.args.get('model_name'))
+    
+    if model_name:
+        # Check specific model
+        if model_name in variables.active_downloads:
+            return jsonify(variables.active_downloads[model_name]), 200
+        else:
+            return jsonify({"error": f"No download found for model '{model_name}'"}), 404
+            
+    # Return all downloads
+    return jsonify(variables.active_downloads), 200
+
 
 # Route for loading a model into the NPU
 @app.route('/load_model', methods=['POST'])
@@ -1688,6 +1789,7 @@ def main():
     parser.add_argument('--port', type=str, help="Port for the server")
     parser.add_argument('--debug', action='store_true', help="Enable debug mode")
     parser.add_argument('--models', type=str, help="Path where models will be loaded from")
+    parser.add_argument('--model', type=str, help="Preload this model on startup")
     parser.add_argument('--llamacpp', type=str, help="Path where llama-server executable exists")
     args = parser.parse_args()
 
@@ -1705,7 +1807,7 @@ def main():
         print_color("Debug mode enabled", "yellow")
         rkllama.config.display()
         os.environ["RKLLAMA_DEBUG"] = "1"  # Explicitly set for subprocess consistency
-  
+    
     # Get port from config
     port = rkllama.config.get("server", "port", "8080")
 
@@ -1734,6 +1836,38 @@ def main():
 
     # Start the API server with the chosen port
     print_color(f"Start the API at http://localhost:{port}", "blue")
+
+    # Determine default model to preload on startup
+    default_model = rkllama.config.get("model", "default", "").strip()
+    if not default_model:
+        models_dir = rkllama.config.get_path("models")
+        if os.path.exists(models_dir):
+            try:
+                subdirs = [d for d in os.listdir(models_dir) if os.path.isdir(os.path.join(models_dir, d))]
+                for subdir in sorted(subdirs):
+                    subdir_path = os.path.join(models_dir, subdir)
+                    if any(f.endswith(".rkllm") or f.endswith(".gguf") for f in os.listdir(subdir_path)):
+                        default_model = subdir
+                        break
+            except Exception as e:
+                logger.warning(f"Failed to scan models directory for preloading: {str(e)}")
+
+    if default_model:
+        def preload_model_worker(model_name):
+            # Wait 1.0s to allow Flask to bind port
+            time.sleep(1.0)
+            print_color(f"Preloading model '{model_name}' on startup...", "cyan")
+            try:
+                _, err = load_model(model_name, loaded_by="startup")
+                if err:
+                    print_color(f"Error preloading model '{model_name}': {err}", "yellow")
+                else:
+                    print_color(f"Successfully preloaded model '{model_name}' into NPU", "green")
+            except Exception as e:
+                print_color(f"Exception while preloading model '{model_name}': {str(e)}", "red")
+
+        preload_thread = threading.Thread(target=preload_model_worker, args=(default_model,), daemon=True)
+        preload_thread.start()
 
     # Set Flask debug mode to match our debug flag
     flask_debug = rkllama.config.is_debug_mode()

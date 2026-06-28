@@ -278,6 +278,9 @@ class RKLLAMAConfig:
             if hasattr(args, "models") and args.models:
                 self.set("paths", "models", args.models)    
             
+            if hasattr(args, "model") and args.model:
+                self.set("model", "default", args.model)
+
             if hasattr(args, "llamacpp") and args.llamacpp:
                 self.set("paths", "llamacpp", args.llamacpp)   
 

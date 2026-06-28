@@ -15,3 +15,4 @@ stream_stats = {
     "failed_responses": 0,
     "incomplete_streams": 0  # Streams that didn't receive done=true
 }
+active_downloads = {}

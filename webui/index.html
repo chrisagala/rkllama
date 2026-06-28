@@ -1,0 +1,1083 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>RKLLama Model Manager</title>
+  <meta name="description" content="Premium web interface for managing LLM models on Rockchip RK3588 NPU via RKLLama">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800&family=Geist+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script>
+    tailwind.config = {
+      darkMode: 'class',
+      theme: {
+        extend: {
+          fontFamily: {
+            sans: ['Inter', '-apple-system', 'BlinkMacSystemFont', 'Segoe UI', 'Roboto', 'sans-serif'],
+            mono: ['Geist Mono', 'SFMono-Regular', 'Consolas', 'Liberation Mono', 'monospace'],
+          },
+        }
+      }
+    }
+  </script>
+  <script>
+    if (localStorage.theme === 'dark' || (!('theme' in localStorage) && window.matchMedia('(prefers-color-scheme: dark)').matches)) {
+      document.documentElement.classList.add('dark');
+    } else {
+      document.documentElement.classList.remove('dark');
+    }
+  </script>
+  <style>
+    /* Custom thin scrollbar design */
+    ::-webkit-scrollbar {
+      width: 6px;
+      height: 6px;
+    }
+    ::-webkit-scrollbar-track {
+      background: transparent;
+    }
+    ::-webkit-scrollbar-thumb {
+      background: rgba(156, 163, 175, 0.25);
+      border-radius: 9999px;
+    }
+    ::-webkit-scrollbar-thumb:hover {
+      background: rgba(156, 163, 175, 0.45);
+    }
+    .dark ::-webkit-scrollbar-thumb {
+      background: rgba(75, 85, 99, 0.3);
+    }
+    .dark ::-webkit-scrollbar-thumb:hover {
+      background: rgba(75, 85, 99, 0.5);
+    }
+  </style>
+</head>
+<body class="bg-[#F9F9F8] dark:bg-[#0A0A0A] text-[#191919] dark:text-[#E2E8F0] min-h-screen font-sans transition-colors duration-300 selection:bg-indigo-500/20">
+  <div class="flex flex-col min-h-screen">
+    <!-- Header -->
+    <header class="sticky top-0 z-50 bg-[#F9F9F8]/80 dark:bg-[#0A0A0A]/80 backdrop-blur-md border-b border-neutral-200/50 dark:border-neutral-800/50 py-4 px-6 md:px-8 flex justify-between items-center transition-colors duration-300">
+      <div class="flex items-center gap-3">
+        <div class="w-9 h-9 rounded-lg border border-neutral-200 dark:border-neutral-800 flex items-center justify-center text-neutral-800 dark:text-white bg-white dark:bg-zinc-900 shadow-sm">
+          <svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="m12 3-1.912 5.813a2 2 0 0 1-1.275 1.275L3 12l5.813 1.912a2 2 0 0 1 1.275 1.275L12 21l1.912-5.813a2 2 0 0 1 1.275-1.275L21 12l-5.813-1.912a2 2 0 0 1-1.275-1.275L12 3Z"/></svg>
+        </div>
+        <h1 class="text-xl font-bold tracking-tight text-neutral-900 dark:text-white flex items-center gap-1.5">
+          RKLLama <span class="text-xs font-semibold px-2 py-0.5 rounded-full bg-neutral-100 dark:bg-zinc-800 text-neutral-600 dark:text-neutral-400 border border-neutral-200/40 dark:border-neutral-700/40">Manager</span>
+        </h1>
+      </div>
+      
+      <div class="flex items-center gap-4">
+        <!-- Status Pill -->
+        <div id="serverStatus" class="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-medium border border-neutral-200 dark:border-neutral-800 text-neutral-800 dark:text-neutral-250 bg-neutral-100/50 dark:bg-zinc-900/50 transition-all duration-300">
+          <div class="w-1.5 h-1.5 rounded-full bg-current animate-pulse"></div>
+          <span>Checking...</span>
+        </div>
+
+        <!-- Light/Dark Mode Toggle -->
+        <button id="themeToggleBtn" onclick="toggleTheme()" class="w-8 h-8 rounded-lg border border-neutral-200 dark:border-neutral-800 hover:bg-neutral-100 dark:hover:bg-zinc-900 flex items-center justify-center text-sm transition-all duration-200 active:scale-95 text-neutral-600 dark:text-neutral-400" aria-label="Toggle theme">
+          <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" class="hidden dark:block"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
+          <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" class="block dark:hidden"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>
+        </button>
+      </div>
+    </header>
+
+    <main class="max-w-7xl w-full mx-auto px-4 md:px-8 py-8 flex-1 flex flex-col gap-6">
+      
+      <!-- Stats Summary -->
+      <div class="grid grid-cols-2 md:grid-cols-4 gap-4">
+        <div class="bg-white dark:bg-zinc-900 border border-neutral-200/60 dark:border-neutral-800/60 rounded-2xl p-4 flex items-center gap-3.5 transition-all duration-200 hover:border-neutral-300 dark:hover:border-zinc-800 shadow-[0_2px_8px_rgba(0,0,0,0.01)]">
+          <div class="w-10 h-10 rounded-xl border border-neutral-200 dark:border-neutral-800 text-neutral-500 dark:text-neutral-400 flex items-center justify-center shrink-0 bg-neutral-50 dark:bg-zinc-950/30">
+            <svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></svg>
+          </div>
+          <div>
+            <div class="text-[11px] font-semibold text-neutral-400 dark:text-neutral-500 uppercase tracking-wider">Total Models</div>
+            <div class="text-xl font-bold text-neutral-800 dark:text-white" id="statTotal">—</div>
+          </div>
+        </div>
+        
+        <div class="bg-white dark:bg-zinc-900 border border-neutral-200/60 dark:border-neutral-800/60 rounded-2xl p-4 flex items-center gap-3.5 transition-all duration-200 hover:border-neutral-300 dark:hover:border-zinc-800 shadow-[0_2px_8px_rgba(0,0,0,0.01)]">
+          <div class="w-10 h-10 rounded-xl border border-neutral-200 dark:border-neutral-800 text-neutral-500 dark:text-neutral-400 flex items-center justify-center shrink-0 bg-neutral-50 dark:bg-zinc-950/30">
+            <svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
+          </div>
+          <div>
+            <div class="text-[11px] font-semibold text-neutral-400 dark:text-neutral-500 uppercase tracking-wider">Loaded on NPU</div>
+            <div class="text-xl font-bold text-neutral-800 dark:text-white" id="statLoaded">—</div>
+          </div>
+        </div>
+
+        <div class="bg-white dark:bg-zinc-900 border border-neutral-200/60 dark:border-neutral-800/60 rounded-2xl p-4 flex items-center gap-3.5 transition-all duration-200 hover:border-neutral-300 dark:hover:border-zinc-800 shadow-[0_2px_8px_rgba(0,0,0,0.01)]">
+          <div class="w-10 h-10 rounded-xl border border-neutral-200 dark:border-neutral-800 text-neutral-500 dark:text-neutral-400 flex items-center justify-center shrink-0 bg-neutral-50 dark:bg-zinc-950/30">
+            <svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect width="20" height="8" x="2" y="3" rx="2"/><rect width="20" height="8" x="2" y="13" rx="2"/><path d="M6 7h.01M6 17h.01"/></svg>
+          </div>
+          <div>
+            <div class="text-[11px] font-semibold text-neutral-400 dark:text-neutral-500 uppercase tracking-wider">Platform</div>
+            <div class="text-base font-bold text-neutral-800 dark:text-white" id="statPlatform">—</div>
+          </div>
+        </div>
+
+        <div class="bg-white dark:bg-zinc-900 border border-neutral-200/60 dark:border-neutral-800/60 rounded-2xl p-4 flex items-center gap-3.5 transition-all duration-200 hover:border-neutral-300 dark:hover:border-zinc-800 shadow-[0_2px_8px_rgba(0,0,0,0.01)]">
+          <div class="w-10 h-10 rounded-xl border border-neutral-200 dark:border-neutral-800 text-neutral-500 dark:text-neutral-400 flex items-center justify-center shrink-0 bg-neutral-50 dark:bg-zinc-950/30">
+            <svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4M12 8h.01"/></svg>
+          </div>
+          <div>
+            <div class="text-[11px] font-semibold text-neutral-400 dark:text-neutral-500 uppercase tracking-wider">Server Version</div>
+            <div class="text-base font-bold text-neutral-800 dark:text-white" id="statVersion">—</div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Split Layout Workspace -->
+      <div class="grid grid-cols-12 gap-8 items-start">
+        
+        <!-- Left Pane: Control Panel (Pull Model & Background Downloads) -->
+        <div class="col-span-12 lg:col-span-5 flex flex-col gap-6">
+          
+          <!-- Pull Form Card -->
+          <div class="bg-white dark:bg-zinc-900 border border-neutral-200/60 dark:border-neutral-800/60 rounded-2xl p-6 shadow-sm flex flex-col gap-6">
+            <div class="flex items-center gap-2">
+              <span class="text-neutral-500 dark:text-neutral-400">
+                <svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5M12 15V3"/></svg>
+              </span>
+              <h2 class="text-base font-bold text-neutral-900 dark:text-white">Pull Model from HuggingFace</h2>
+            </div>
+
+            <form class="flex flex-col gap-4" id="pullForm" onsubmit="pullModel(event)">
+              <div class="flex flex-col gap-1.5">
+                <label class="text-xs font-semibold text-neutral-500 dark:text-neutral-400 uppercase tracking-wider">HuggingFace Repository</label>
+                <input type="text" class="w-full bg-neutral-50 dark:bg-zinc-950/40 border border-neutral-200 dark:border-neutral-800 rounded-xl px-4 py-2.5 text-sm text-neutral-900 dark:text-neutral-100 placeholder-neutral-400 dark:placeholder-zinc-600 transition-all duration-200 focus:outline-none focus:border-indigo-500 dark:focus:border-indigo-400 focus:ring-2 focus:ring-indigo-500/10 dark:focus:ring-indigo-400/10" id="pullRepo" placeholder="e.g. whaoyang/unsloth-gemma-3-1b-it-rk3588-1.2.1" required>
+              </div>
+
+              <div class="flex flex-col gap-1.5">
+                <label class="text-xs font-semibold text-neutral-500 dark:text-neutral-400 uppercase tracking-wider">Filename (.rkllm)</label>
+                <input type="text" class="w-full bg-neutral-50 dark:bg-zinc-950/40 border border-neutral-200 dark:border-neutral-800 rounded-xl px-4 py-2.5 text-sm text-neutral-900 dark:text-neutral-100 placeholder-neutral-400 dark:placeholder-zinc-600 transition-all duration-200 focus:outline-none focus:border-indigo-500 dark:focus:border-indigo-400 focus:ring-2 focus:ring-indigo-500/10 dark:focus:ring-indigo-400/10" id="pullFile" placeholder="e.g. gemma-3-1b-it_w8a8_g128_rk3588.rkllm" required>
+              </div>
+
+              <div class="flex flex-col gap-1.5">
+                <label class="text-xs font-semibold text-neutral-500 dark:text-neutral-400 uppercase tracking-wider">Local Model Name (alias)</label>
+                <input type="text" class="w-full bg-neutral-50 dark:bg-zinc-950/40 border border-neutral-200 dark:border-neutral-800 rounded-xl px-4 py-2.5 text-sm text-neutral-900 dark:text-neutral-100 placeholder-neutral-400 dark:placeholder-zinc-600 transition-all duration-200 focus:outline-none focus:border-indigo-500 dark:focus:border-indigo-400 focus:ring-2 focus:ring-indigo-500/10 dark:focus:ring-indigo-400/10" id="pullName" placeholder="e.g. gemma-3:1b">
+                <span class="text-[11px] text-neutral-400 dark:text-neutral-500 italic">Leave empty to use filename as model name</span>
+              </div>
+
+              <button type="submit" class="w-full inline-flex items-center justify-center gap-2 px-4 py-3 bg-neutral-950 dark:bg-white hover:bg-neutral-800 dark:hover:bg-neutral-100 text-white dark:text-neutral-950 rounded-xl text-sm font-semibold transition-all duration-200 focus:outline-none focus:ring-2 focus:ring-indigo-500/20 active:scale-[0.98] disabled:opacity-50 disabled:cursor-not-allowed mt-2 shadow-sm" id="pullBtn">
+                <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="w-4 h-4"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5M12 15V3"/></svg>
+                <span>Pull Model</span>
+              </button>
+
+              <div class="border-t border-neutral-100 dark:border-zinc-800 pt-4 mt-2">
+                <span class="text-xs font-semibold text-neutral-400 dark:text-neutral-500 uppercase tracking-wider block mb-2.5">Quick presets:</span>
+                <div class="flex flex-wrap gap-2">
+                  <button type="button" class="px-3 py-1 rounded-full text-xs font-medium border border-neutral-200 dark:border-neutral-800 bg-neutral-50 dark:bg-zinc-950/40 hover:border-neutral-300 dark:hover:border-zinc-700 text-neutral-600 dark:text-neutral-400 hover:text-neutral-900 dark:hover:text-neutral-100 transition-all duration-150 active:scale-95" onclick="fillPreset('whaoyang/unsloth-gemma-3-1b-it-rk3588-1.2.1','gemma-3-1b-it_w8a8_g128_rk3588.rkllm','gemma-3:1b')">Gemma 3 1B</button>
+                  <button type="button" class="preset-btn px-3 py-1 rounded-full text-xs font-medium border border-neutral-200 dark:border-neutral-800 bg-neutral-50 dark:bg-zinc-950/40 hover:border-neutral-300 dark:hover:border-zinc-700 text-neutral-600 dark:text-neutral-400 hover:text-neutral-900 dark:hover:text-neutral-100 transition-all duration-150 active:scale-95" onclick="fillPreset('whaoyang/unsloth-gemma-3-4b-it-rk3588-1.2.1','gemma3-4b-rk3588-w8a8_g128-opt-0-hybrid-ratio-0.25.rkllm','gemma-3:4b')">Gemma 3 4B</button>
+                  <button type="button" class="preset-btn px-3 py-1 rounded-full text-xs font-medium border border-neutral-200 dark:border-neutral-800 bg-neutral-50 dark:bg-zinc-950/40 hover:border-neutral-300 dark:hover:border-zinc-700 text-neutral-600 dark:text-neutral-400 hover:text-neutral-900 dark:hover:text-neutral-100 transition-all duration-150 active:scale-95" onclick="fillPreset('punchnox/Tinnyllama-1.1B-rk3588-rkllm-1.1.4','TinyLlama-1.1B-Chat-v1.0-rk3588-w8a8-opt-0-hybrid-ratio-0.5.rkllm','tinyllama-chat:1.1b')">TinyLlama 1.1B</button>
+                  <button type="button" class="preset-btn px-3 py-1 rounded-full text-xs font-medium border border-neutral-200 dark:border-neutral-800 bg-neutral-50 dark:bg-zinc-950/40 hover:border-neutral-300 dark:hover:border-zinc-700 text-neutral-600 dark:text-neutral-400 hover:text-neutral-900 dark:hover:text-neutral-100 transition-all duration-150 active:scale-95" onclick="fillPreset('c01zaut/Qwen2.5-3B-Instruct-RK3588-1.1.4','Qwen2.5-3B-Instruct-rk3588-w8a8-opt-0-hybrid-ratio-0.0.rkllm','qwen2.5:3b')">Qwen 2.5 3B</button>
+                  <button type="button" class="preset-btn px-3 py-1 rounded-full text-xs font-medium border border-neutral-200 dark:border-neutral-800 bg-neutral-50 dark:bg-zinc-950/40 hover:border-neutral-300 dark:hover:border-zinc-700 text-neutral-600 dark:text-neutral-400 hover:text-neutral-900 dark:hover:text-neutral-100 transition-all duration-150 active:scale-95" onclick="fillPreset('limcheekin/Qwen2.5-0.5B-Instruct-rk3588-1.1.4','Qwen2.5-0.5B-Instruct-rk3588-w8a8-opt-0-hybrid-ratio-0.0.rkllm','qwen2.5:0.5b')">Qwen 2.5 0.5B</button>
+                </div>
+              </div>
+            </form>
+          </div>
+
+          <!-- Background Downloads Section -->
+          <div class="bg-white dark:bg-zinc-900 border border-neutral-200/60 dark:border-neutral-800/60 rounded-2xl p-6 shadow-sm flex flex-col gap-5 hidden transition-all duration-300" id="downloadsSection">
+            <div class="flex items-center gap-2 pb-3 border-b border-neutral-100 dark:border-zinc-800/60">
+              <span class="text-neutral-500 dark:text-neutral-400">
+                <svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5M12 15V3"/></svg>
+              </span>
+              <h2 class="text-base font-bold text-neutral-900 dark:text-white">Active Downloads</h2>
+            </div>
+            <div class="flex flex-col gap-3" id="downloadsList">
+              <!-- Rendered dynamically -->
+            </div>
+          </div>
+
+        </div>
+
+        <!-- Right Pane: Models View & Chat Tabbed Workspace -->
+        <div class="col-span-12 lg:col-span-7 flex flex-col">
+          
+          <!-- Tab Headers -->
+          <div class="flex border-b border-neutral-200 dark:border-neutral-800 gap-2 mb-6 shrink-0 text-neutral-500">
+            <button onclick="switchTab('models')" id="tabBtnModels" class="px-4 py-2 text-sm font-semibold border-b-2 border-indigo-600 dark:border-indigo-400 text-neutral-900 dark:text-white transition-all duration-200 active:scale-98 flex items-center gap-2">
+              <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect width="8" height="8" x="3" y="3" rx="1"/><rect width="8" height="8" x="13" y="3" rx="1"/><rect width="8" height="8" x="3" y="13" rx="1"/><rect width="8" height="8" x="13" y="13" rx="1"/></svg>
+              <span>Models Manager</span>
+            </button>
+            <button onclick="switchTab('chat')" id="tabBtnChat" class="px-4 py-2 text-sm font-semibold border-b-2 border-transparent hover:text-neutral-900 dark:hover:text-white transition-all duration-200 active:scale-98 flex items-center gap-2">
+              <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+              <span>Chat Playground</span>
+            </button>
+          </div>
+
+          <!-- Tab: Models Manager Content -->
+          <div id="tabContentModels" class="flex flex-col gap-6">
+            <!-- Running Models -->
+            <div class="bg-white dark:bg-zinc-900 border border-neutral-200/60 dark:border-neutral-800/60 rounded-2xl p-6 shadow-sm flex flex-col gap-5">
+              <div class="flex justify-between items-center pb-3 border-b border-neutral-100 dark:border-zinc-800/60">
+                <div class="flex items-center gap-2">
+                  <span class="text-neutral-500 dark:text-neutral-400">
+                    <svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
+                  </span>
+                  <h2 class="text-base font-bold text-neutral-900 dark:text-white">Running Models (NPU)</h2>
+                </div>
+                <button class="px-2.5 py-1 text-xs font-semibold bg-neutral-50 dark:bg-zinc-950/40 hover:bg-neutral-100 dark:hover:bg-zinc-800 border border-neutral-200/60 dark:border-neutral-800/60 text-neutral-600 dark:text-neutral-400 rounded-lg transition-colors duration-200 flex items-center gap-1.5" onclick="refreshAll()">
+                  <svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8M21 3v5h-5M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16M3 21v-5h5"/></svg>
+                  <span>Refresh</span>
+                </button>
+              </div>
+              
+              <div class="flex flex-col gap-3" id="runningModels">
+                <div class="flex flex-col items-center justify-center text-center p-8 border border-dashed border-neutral-200 dark:border-neutral-800 rounded-xl text-neutral-400 dark:text-neutral-500">
+                  <div class="w-8 h-8 mb-2 flex items-center justify-center text-neutral-400 dark:text-neutral-500">
+                    <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
+                  </div>
+                  <div class="font-semibold text-neutral-700 dark:text-neutral-300 text-sm">No models loaded</div>
+                  <div class="text-xs mt-0.5">Models are loaded into the NPU on first request</div>
+                </div>
+              </div>
+            </div>
+
+            <!-- All Available Models -->
+            <div class="bg-white dark:bg-zinc-900 border border-neutral-200/60 dark:border-neutral-800/60 rounded-2xl p-6 shadow-sm flex flex-col gap-5">
+              <div class="flex justify-between items-center pb-3 border-b border-neutral-100 dark:border-zinc-800/60">
+                <div class="flex items-center gap-2">
+                  <span class="text-neutral-500 dark:text-neutral-400">
+                    <svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></svg>
+                  </span>
+                  <h2 class="text-base font-bold text-neutral-900 dark:text-white">All Available Models</h2>
+                </div>
+                <button class="px-2.5 py-1 text-xs font-semibold bg-neutral-50 dark:bg-zinc-950/40 hover:bg-neutral-100 dark:hover:bg-zinc-800 border border-neutral-200/60 dark:border-neutral-800/60 text-neutral-600 dark:text-neutral-400 rounded-lg transition-colors duration-200 flex items-center gap-1.5" onclick="refreshAll()">
+                  <svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8M21 3v5h-5M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16M3 21v-5h5"/></svg>
+                  <span>Refresh</span>
+                </button>
+              </div>
+
+              <div class="flex flex-col gap-3" id="allModels">
+                <div class="flex flex-col items-center justify-center text-center p-8 border border-dashed border-neutral-200 dark:border-neutral-800 rounded-xl text-neutral-400 dark:text-neutral-500">
+                  <div class="w-8 h-8 mb-2 flex items-center justify-center text-neutral-400 dark:text-neutral-500">
+                    <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></svg>
+                  </div>
+                  <div class="font-semibold text-neutral-700 dark:text-neutral-300 text-sm">No models found</div>
+                  <div class="text-xs mt-0.5">Pull a model from HuggingFace to get started</div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Tab: Chat Playground Content -->
+          <div id="tabContentChat" class="hidden flex-col bg-white dark:bg-zinc-900 border border-neutral-200/60 dark:border-neutral-800/60 rounded-2xl shadow-sm min-h-[550px] h-[600px] overflow-hidden transition-all duration-350">
+            <!-- Chat Header -->
+            <div class="px-5 py-4 border-b border-neutral-100 dark:border-zinc-800/60 flex items-center justify-between gap-4">
+              <div class="flex items-center gap-2.5 flex-1 min-w-0">
+                <span class="text-sm font-semibold text-neutral-500 dark:text-neutral-400 shrink-0">Model:</span>
+                <select id="chatModelSelect" class="bg-neutral-50 dark:bg-zinc-950/40 border border-neutral-200 dark:border-neutral-800 rounded-xl px-3 py-2 text-xs text-neutral-900 dark:text-neutral-100 font-semibold focus:outline-none focus:border-indigo-500 dark:focus:border-indigo-400 max-w-xs w-full">
+                  <option value="" disabled selected>Select a model to chat...</option>
+                </select>
+              </div>
+              <button onclick="clearChat()" class="px-3 py-2 bg-neutral-50 dark:bg-zinc-950/40 hover:bg-neutral-100 dark:hover:bg-zinc-800 text-neutral-600 dark:text-neutral-400 rounded-xl text-xs font-semibold border border-neutral-200 dark:border-neutral-800 transition-colors flex items-center gap-1.5">
+                <svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" class="w-3 h-3"><path d="M3 6h18M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/></svg>
+                <span>Clear</span>
+              </button>
+            </div>
+
+            <!-- Messages Area -->
+            <div class="flex-1 overflow-y-auto p-5 flex flex-col gap-4" id="chatMessages">
+              <!-- Empty State -->
+              <div class="flex-1 flex flex-col items-center justify-center text-center p-8 text-neutral-400 dark:text-neutral-500" id="chatEmptyState">
+                <div class="w-10 h-10 mb-2 flex items-center justify-center text-neutral-400 dark:text-neutral-500">
+                  <svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+                </div>
+                <div class="font-semibold text-neutral-700 dark:text-neutral-300 text-sm">Model Playground</div>
+                <div class="text-xs mt-1 max-w-xs mx-auto leading-relaxed">Select a model and start chatting to test the NPU inference directly.</div>
+              </div>
+            </div>
+
+            <!-- Chat Input Area -->
+            <div class="p-4 border-t border-neutral-100 dark:border-zinc-800/60 bg-neutral-50/50 dark:bg-zinc-950/20">
+              <form class="flex gap-3" onsubmit="sendChatMessage(event)">
+                <textarea id="chatInput" placeholder="Send a message..." rows="1" class="flex-1 resize-none bg-white dark:bg-zinc-950 border border-neutral-200 dark:border-neutral-800 rounded-xl px-4 py-3 text-sm text-neutral-900 dark:text-neutral-100 placeholder-neutral-400 dark:placeholder-zinc-600 transition-all duration-200 focus:outline-none focus:border-indigo-500 dark:focus:border-indigo-400 focus:ring-2 focus:ring-indigo-500/10 dark:focus:ring-indigo-400/10" onkeydown="handleChatInputKeyDown(event)"></textarea>
+                <button type="submit" class="px-4 bg-neutral-950 dark:bg-white hover:bg-neutral-800 dark:hover:bg-neutral-100 text-white dark:text-neutral-950 rounded-xl flex items-center justify-center transition-all duration-150 active:scale-95 shadow-sm font-semibold shrink-0">
+                  Send
+                </button>
+              </form>
+              <div class="text-[10px] text-neutral-400 dark:text-neutral-500 mt-2 text-center">
+                Note: The model will auto-load into the NPU on first message if not running already.
+              </div>
+            </div>
+          </div>
+          
+        </div>
+      </div>
+    </main>
+  </div>
+
+  <!-- Toast Container -->
+  <div class="fixed bottom-6 right-6 z-50 flex flex-col gap-2.5 max-w-sm w-full pointer-events-none" id="toastContainer"></div>
+
+  <!-- Confirm Modal -->
+  <div class="fixed inset-0 z-50 flex items-center justify-center bg-black/40 backdrop-blur-sm hidden transition-opacity duration-200" id="confirmModal">
+    <div class="bg-white dark:bg-zinc-900 border border-neutral-200 dark:border-neutral-800 rounded-2xl p-6 max-w-md w-full mx-4 shadow-xl transform transition-transform duration-200 scale-95" id="modalContainer">
+      <div class="text-lg font-bold text-neutral-900 dark:text-white mb-2" id="modalTitle">Confirm Action</div>
+      <div class="text-sm text-neutral-500 dark:text-neutral-400 mb-6 leading-relaxed" id="modalText">Are you sure?</div>
+      <div class="flex gap-3 justify-end">
+        <button class="px-4 py-2 text-sm font-semibold bg-neutral-100 dark:bg-zinc-800 hover:bg-neutral-200 dark:hover:bg-zinc-700 text-neutral-700 dark:text-neutral-300 rounded-xl transition-colors duration-200" onclick="closeModal()">Cancel</button>
+        <button class="px-4 py-2 text-sm font-semibold bg-red-600 hover:bg-red-700 text-white rounded-xl transition-colors duration-200" id="modalConfirmBtn" onclick="modalConfirmAction()">Confirm</button>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const API_BASE = window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1'
+      ? `http://${window.location.hostname}:8080`
+      : `${window.location.protocol}//${window.location.hostname}:8080`;
+
+    let runningModelNames = new Set();
+    let pendingModalAction = null;
+    let activeDownloadInterval = null;
+    let prevDownloads = {};
+    let chatHistory = [];
+
+    // Monochrome Lucide-style Icon SVGs for Javascript renders
+    const iconDisk = `<svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" class="w-3 h-3"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><polyline points="17 21 17 13 7 13 7 21"/><polyline points="7 3 7 8 15 8"/></svg>`;
+    const iconWrench = `<svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" class="w-3 h-3"><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/></svg>`;
+    const iconCpu = `<svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" class="w-3 h-3"><rect width="16" height="16" x="4" y="4" rx="2"/><rect width="6" height="6" x="9" y="9" rx="1"/><path d="M9 1v3M15 1v3M9 20v3M15 20v3M20 9h3M20 15h3M1 9h3M1 15h3"/></svg>`;
+    const iconClock = `<svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" class="w-3 h-3"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>`;
+    const iconTerminal = `<svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" class="w-4.5 h-4.5"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>`;
+    const iconActivity = `<svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" class="w-4.5 h-4.5"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>`;
+    const iconSparkles = `<svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" class="w-4.5 h-4.5"><path d="M12 3v1m0 16v1m9-9h-1M4 12H3m15.364-6.364-.707.707M6.343 17.657l-.707.707m0-12.728.707.707m11.314 11.314.707.707M12 7a5 5 0 1 0 0 10 5 5 0 0 0 0-10Z"/></svg>`;
+    const iconChat = `<svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" class="w-3.5 h-3.5"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>`;
+    const iconTrash = `<svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" class="w-3.5 h-3.5"><path d="M3 6h18M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/></svg>`;
+    const iconPlay = `<svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" class="w-3.5 h-3.5"><polygon points="6 3 20 12 6 21 6 3"/></svg>`;
+    const iconUnload = `<svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" class="w-3.5 h-3.5"><path d="M4 20h16M12 4v12M8 8l4-4 4 4"/></svg>`;
+    const iconUser = `<svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" class="w-3.5 h-3.5"><path d="M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2M12 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8Z"/></svg>`;
+
+    // ── Theme Management ──
+    function toggleTheme() {
+      if (document.documentElement.classList.contains('dark')) {
+        document.documentElement.classList.remove('dark');
+        localStorage.theme = 'light';
+      } else {
+        document.documentElement.classList.add('dark');
+        localStorage.theme = 'dark';
+      }
+      updateThemeToggleButton();
+    }
+
+    function updateThemeToggleButton() {
+      const btn = document.getElementById('themeToggleBtn');
+      if (document.documentElement.classList.contains('dark')) {
+        btn.innerHTML = `<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41/></svg>`;
+      } else {
+        btn.innerHTML = `<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>`;
+      }
+    }
+    updateThemeToggleButton();
+
+    // ── Tab Management ──
+    function switchTab(tab) {
+      const tabBtnModels = document.getElementById('tabBtnModels');
+      const tabBtnChat = document.getElementById('tabBtnChat');
+      const tabContentModels = document.getElementById('tabContentModels');
+      const tabContentChat = document.getElementById('tabContentChat');
+
+      if (tab === 'models') {
+        tabBtnModels.className = "px-4 py-2 text-sm font-semibold border-b-2 border-indigo-600 dark:border-indigo-400 text-neutral-900 dark:text-white transition-all duration-200 active:scale-98 flex items-center gap-2";
+        tabBtnChat.className = "px-4 py-2 text-sm font-semibold border-b-2 border-transparent text-neutral-500 hover:text-neutral-900 dark:hover:text-white transition-all duration-200 active:scale-98 flex items-center gap-2";
+        tabContentModels.classList.remove('hidden');
+        tabContentChat.classList.add('hidden');
+        tabContentChat.classList.remove('flex');
+      } else {
+        tabBtnChat.className = "px-4 py-2 text-sm font-semibold border-b-2 border-indigo-600 dark:border-indigo-400 text-neutral-900 dark:text-white transition-all duration-200 active:scale-98 flex items-center gap-2";
+        tabBtnModels.className = "px-4 py-2 text-sm font-semibold border-b-2 border-transparent text-neutral-500 hover:text-neutral-900 dark:hover:text-white transition-all duration-200 active:scale-98 flex items-center gap-2";
+        tabContentChat.classList.remove('hidden');
+        tabContentChat.classList.add('flex');
+        tabContentModels.classList.add('hidden');
+      }
+    }
+
+    function startChatting(modelName) {
+      switchTab('chat');
+      const select = document.getElementById('chatModelSelect');
+      select.value = modelName;
+      document.getElementById('chatInput').focus();
+      showToast(`Model "${modelName}" selected for testing`, 'info');
+    }
+
+    // ── Toast Notifications ──
+    function showToast(message, type = 'info') {
+      const container = document.getElementById('toastContainer');
+      const borderColors = {
+        success: 'border-emerald-500/20 text-emerald-800 dark:text-emerald-300 bg-white dark:bg-zinc-900',
+        error: 'border-red-500/20 text-red-800 dark:text-red-300 bg-white dark:bg-zinc-900',
+        info: 'border-blue-500/20 text-blue-800 dark:text-blue-300 bg-white dark:bg-zinc-900'
+      };
+      
+      const svgIcon = {
+        success: `<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="w-4 h-4 text-emerald-600 dark:text-emerald-400"><polyline points="20 6 9 17 4 12"/></svg>`,
+        error: `<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="w-4 h-4 text-rose-600 dark:text-rose-400"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>`,
+        info: `<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="w-4 h-4 text-blue-600 dark:text-blue-400"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>`
+      };
+      
+      const toast = document.createElement('div');
+      toast.className = `flex items-center gap-3 px-4 py-3 bg-white dark:bg-zinc-900 border rounded-xl shadow-lg text-sm pointer-events-auto transition-all duration-300 transform translate-x-12 opacity-0 ${borderColors[type] || borderColors.info}`;
+      toast.innerHTML = `<span>${svgIcon[type] || svgIcon.info}</span><span>${message}</span>`;
+      
+      container.appendChild(toast);
+      
+      // Force layout reflow
+      toast.offsetHeight;
+      toast.classList.remove('translate-x-12', 'opacity-0');
+      toast.classList.add('translate-x-0', 'opacity-100');
+      
+      setTimeout(() => {
+        toast.classList.remove('translate-x-0', 'opacity-100');
+        toast.classList.add('translate-x-12', 'opacity-0');
+        setTimeout(() => toast.remove(), 300);
+      }, 4000);
+    }
+
+    // ── Confirm Modal ──
+    function openModal(title, text, action) {
+      document.getElementById('modalTitle').textContent = title;
+      document.getElementById('modalText').textContent = text;
+      pendingModalAction = action;
+      
+      const overlay = document.getElementById('confirmModal');
+      const container = document.getElementById('modalContainer');
+      overlay.classList.remove('hidden');
+      
+      // Force layout reflow
+      overlay.offsetHeight;
+      overlay.classList.add('opacity-100');
+      container.classList.remove('scale-95');
+      container.classList.add('scale-100');
+    }
+
+    function closeModal() {
+      const overlay = document.getElementById('confirmModal');
+      const container = document.getElementById('modalContainer');
+      overlay.classList.remove('opacity-100');
+      container.classList.remove('scale-100');
+      container.classList.add('scale-95');
+      setTimeout(() => {
+        overlay.classList.add('hidden');
+      }, 200);
+      pendingModalAction = null;
+    }
+
+    function modalConfirmAction() {
+      if (pendingModalAction) pendingModalAction();
+      closeModal();
+    }
+
+    // ── Server Status ──
+    async function checkServerStatus() {
+      const el = document.getElementById('serverStatus');
+      try {
+        const res = await fetch(`${API_BASE}/api/version`, { signal: AbortSignal.timeout(3000) });
+        if (res.ok) {
+          const data = await res.json();
+          el.className = 'inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-medium border border-neutral-200 dark:border-neutral-800 text-neutral-800 dark:text-neutral-250 bg-neutral-100/50 dark:bg-zinc-900/50 transition-all duration-300';
+          el.querySelector('span').textContent = `Online · v${data.version}`;
+          document.getElementById('statVersion').textContent = `v${data.version}`;
+          return true;
+        }
+      } catch (e) {}
+      el.className = 'inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-medium border border-rose-250 dark:border-rose-900/30 text-rose-600 dark:text-rose-450 bg-rose-50/50 dark:bg-rose-950/10 transition-all duration-300';
+      el.querySelector('span').textContent = 'Offline';
+      document.getElementById('statVersion').textContent = '—';
+      return false;
+    }
+
+    // ── Fetch Models ──
+    async function fetchAllModels() {
+      try {
+        const res = await fetch(`${API_BASE}/api/tags`);
+        const data = await res.json();
+        return data.models || [];
+      } catch (e) {
+        return [];
+      }
+    }
+
+    async function fetchRunningModels() {
+      try {
+        const res = await fetch(`${API_BASE}/api/ps`);
+        const data = await res.json();
+        return data.models || [];
+      } catch (e) {
+        return [];
+      }
+    }
+
+    // ── Format Bytes ──
+    function formatBytes(bytes) {
+      if (!bytes || bytes === 0) return '—';
+      const units = ['B', 'KB', 'MB', 'GB'];
+      let i = 0;
+      let val = bytes;
+      while (val >= 1024 && i < units.length - 1) { val /= 1024; i++; }
+      return `${val.toFixed(1)} ${units[i]}`;
+    }
+
+    // ── Update Chat Model Dropdown ──
+    function updateChatModelDropdown(models) {
+      const dropdown = document.getElementById('chatModelSelect');
+      const selectedValue = dropdown.value;
+      
+      dropdown.innerHTML = '<option value="" disabled selected>Select a model to chat...</option>' + 
+        models.map(m => `<option value="${m.name}">${m.name} (${m.details?.format || 'rkllm'})</option>`).join('');
+      
+      if (models.some(m => m.name === selectedValue)) {
+        dropdown.value = selectedValue;
+      }
+    }
+
+    // ── Render Running Models ──
+    function renderRunningModels(models) {
+      const container = document.getElementById('runningModels');
+      runningModelNames = new Set(models.map(m => m.name));
+      document.getElementById('statLoaded').textContent = models.length;
+
+      if (models.length === 0) {
+        container.innerHTML = `
+          <div class="flex flex-col items-center justify-center text-center p-8 border border-dashed border-neutral-200 dark:border-neutral-800 rounded-xl text-neutral-400 dark:text-neutral-500">
+            <div class="w-8 h-8 mb-2 flex items-center justify-center text-neutral-400 dark:text-neutral-500">
+              <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
+            </div>
+            <div class="font-semibold text-neutral-700 dark:text-neutral-300 text-sm">No models loaded</div>
+            <div class="text-xs mt-0.5">Models are loaded into the NPU on first request</div>
+          </div>`;
+        return;
+      }
+
+      container.innerHTML = models.map(m => `
+        <div class="flex items-center justify-between p-4 bg-neutral-50 dark:bg-zinc-950/40 border border-neutral-200/50 dark:border-neutral-800/50 rounded-xl transition-all duration-200 hover:border-violet-500/30 dark:hover:border-violet-500/20">
+          <div class="flex items-center gap-3 min-w-0">
+            <div class="w-10 h-10 rounded-lg border border-neutral-200 dark:border-neutral-800 text-neutral-500 dark:text-neutral-400 flex items-center justify-center shrink-0 bg-white dark:bg-zinc-900">
+              ${iconSparkles}
+            </div>
+            <div class="min-w-0">
+              <div class="font-semibold text-neutral-900 dark:text-neutral-100 truncate text-sm">${m.name}</div>
+              <div class="flex items-center gap-2.5 mt-1.5 flex-wrap">
+                <span class="inline-flex items-center gap-1 text-[10px] px-2 py-0.5 rounded bg-white dark:bg-zinc-900 text-neutral-500 dark:text-neutral-400 border border-neutral-200/50 dark:border-neutral-800/50 font-medium">${iconDisk} ${formatBytes(m.size)}</span>
+                <span class="inline-flex items-center gap-1 text-[10px] px-2 py-0.5 rounded bg-white dark:bg-zinc-900 text-neutral-500 dark:text-neutral-400 border border-neutral-200/50 dark:border-neutral-800/50 font-medium">${iconWrench} ${m.details?.parameter_size || '?'}</span>
+                <span class="inline-flex items-center gap-1 text-[10px] px-2 py-0.5 rounded bg-white dark:bg-zinc-900 text-neutral-500 dark:text-neutral-400 border border-neutral-200/50 dark:border-neutral-800/50 font-medium">${iconCpu} ${m.details?.quantization_level || '?'}</span>
+                ${m.loaded_at ? `<span class="inline-flex items-center gap-1 text-[10px] px-2 py-0.5 text-neutral-400 dark:text-neutral-500">${iconClock} Loaded ${new Date(m.loaded_at).toLocaleTimeString()}</span>` : ''}
+              </div>
+            </div>
+          </div>
+          <div class="flex items-center gap-2 shrink-0">
+            <span class="inline-flex items-center text-[10px] px-2 py-0.5 rounded-full bg-neutral-150 dark:bg-zinc-800 text-neutral-850 dark:text-neutral-350 font-bold border border-neutral-200/40 dark:border-neutral-700/40">Active</span>
+            <button class="px-2.5 py-1.5 bg-neutral-900 hover:bg-neutral-850 dark:bg-white dark:hover:bg-neutral-100 text-white dark:text-neutral-950 rounded-lg text-xs font-semibold transition-colors duration-200 active:scale-95 flex items-center gap-1 shadow-sm" onclick="startChatting('${m.name}')">
+              ${iconChat}
+              <span>Chat</span>
+            </button>
+            <button class="px-2.5 py-1.5 bg-white dark:bg-zinc-900 hover:bg-neutral-100 dark:hover:bg-zinc-800 border border-neutral-200 dark:border-neutral-800 text-neutral-700 dark:text-neutral-300 rounded-lg text-xs font-semibold transition-colors duration-200 active:scale-95 flex items-center gap-1 shadow-sm" onclick="unloadModel('${m.name}')">
+              ${iconUnload}
+              <span>Unload</span>
+            </button>
+          </div>
+        </div>
+      `).join('');
+    }
+
+    // ── Render All Models ──
+    function renderAllModels(models) {
+      const container = document.getElementById('allModels');
+      document.getElementById('statTotal').textContent = models.length;
+      document.getElementById('statPlatform').textContent = 'RK3588';
+
+      // Update the chat playground dropdown list
+      updateChatModelDropdown(models);
+
+      if (models.length === 0) {
+        container.innerHTML = `
+          <div class="flex flex-col items-center justify-center text-center p-8 border border-dashed border-neutral-200 dark:border-neutral-800 rounded-xl text-neutral-400 dark:text-neutral-500">
+            <div class="w-8 h-8 mb-2 flex items-center justify-center text-neutral-400 dark:text-neutral-500">
+              <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></svg>
+            </div>
+            <div class="font-semibold text-neutral-700 dark:text-neutral-300 text-sm">No models found</div>
+            <div class="text-xs mt-0.5">Pull a model from HuggingFace to get started</div>
+          </div>`;
+        return;
+      }
+
+      container.innerHTML = models.map(m => {
+        const isLoaded = runningModelNames.has(m.name);
+        const format = m.details?.format || 'rkllm';
+        const isGguf = format.toLowerCase() === 'gguf';
+        return `
+          <div class="flex items-center justify-between p-4 bg-neutral-50 dark:bg-zinc-950/40 border border-neutral-200/50 dark:border-neutral-800/50 rounded-xl transition-all duration-200 hover:border-indigo-500/30 dark:hover:border-indigo-500/20">
+            <div class="flex items-center gap-3 min-w-0">
+              <div class="w-10 h-10 rounded-lg border border-neutral-200 dark:border-neutral-800 text-neutral-550 dark:text-neutral-450 flex items-center justify-center shrink-0 bg-white dark:bg-zinc-900">
+                ${isGguf ? iconTerminal : iconActivity}
+              </div>
+              <div class="min-w-0">
+                <div class="font-semibold text-neutral-900 dark:text-neutral-100 truncate text-sm">${m.name}</div>
+                <div class="flex items-center gap-2.5 mt-1.5 flex-wrap">
+                  <span class="inline-flex items-center gap-1 text-[10px] px-2 py-0.5 rounded bg-white dark:bg-zinc-900 text-neutral-500 dark:text-neutral-400 border border-neutral-200/50 dark:border-neutral-800/50 font-medium">${iconDisk} ${formatBytes(m.size)}</span>
+                  <span class="inline-flex items-center gap-1 text-[10px] px-2 py-0.5 rounded bg-white dark:bg-zinc-900 text-neutral-500 dark:text-neutral-400 border border-neutral-200/50 dark:border-neutral-800/50 font-medium">${iconWrench} ${m.details?.parameter_size || '?'}</span>
+                  <span class="inline-flex items-center gap-1 text-[10px] px-2 py-0.5 rounded bg-white dark:bg-zinc-900 text-neutral-500 dark:text-neutral-400 border border-neutral-200/50 dark:border-neutral-800/50 font-medium">${iconCpu} ${m.details?.quantization_level || '?'}</span>
+                  <span class="inline-flex items-center text-[10px] px-2 py-0.5 rounded bg-white dark:bg-zinc-900 text-neutral-550 dark:text-neutral-450 border border-neutral-200/50 dark:border-neutral-800/50 font-semibold">${format.toUpperCase()}</span>
+                </div>
+              </div>
+            </div>
+            <div class="flex items-center gap-2 shrink-0">
+              ${isLoaded
+                ? `<span class="inline-flex items-center text-[10px] px-2 py-0.5 rounded-full bg-neutral-150 dark:bg-zinc-800 text-neutral-800 dark:text-neutral-350 font-bold border border-neutral-200/40 dark:border-neutral-700/40">Loaded</span>
+                   <button class="px-2.5 py-1.5 bg-neutral-900 hover:bg-neutral-850 dark:bg-white dark:hover:bg-neutral-100 text-white dark:text-neutral-950 rounded-lg text-xs font-semibold transition-colors duration-200 active:scale-95 flex items-center gap-1 shadow-sm" onclick="startChatting('${m.name}')">
+                     ${iconChat}
+                     <span>Chat</span>
+                   </button>
+                   <button class="px-2.5 py-1.5 bg-white dark:bg-zinc-900 hover:bg-neutral-100 dark:hover:bg-zinc-800 border border-neutral-200 dark:border-neutral-800 text-neutral-700 dark:text-neutral-300 rounded-lg text-xs font-semibold transition-colors duration-200 active:scale-95 flex items-center gap-1 shadow-sm" onclick="unloadModel('${m.name}')">
+                     ${iconUnload}
+                     <span>Unload</span>
+                   </button>`
+                : `<span class="inline-flex items-center text-[10px] px-2 py-0.5 rounded bg-neutral-200/50 dark:bg-zinc-800/50 text-neutral-500 dark:text-neutral-400 border border-neutral-200/40 dark:border-neutral-700/40 font-bold">Idle</span>
+                   <button class="px-2.5 py-1.5 bg-neutral-900 hover:bg-neutral-850 dark:bg-white dark:hover:bg-neutral-100 text-white dark:text-neutral-950 rounded-lg text-xs font-semibold transition-colors duration-200 active:scale-95 flex items-center gap-1 shadow-sm" onclick="loadModel('${m.name}')">
+                     ${iconPlay}
+                     <span>Load</span>
+                   </button>`
+              }
+              <button class="px-2 py-1.5 bg-rose-50 hover:bg-rose-100 dark:bg-rose-950/20 dark:hover:bg-rose-950/40 text-rose-600 dark:text-rose-450 border border-rose-200/20 dark:border-rose-900/10 rounded-lg text-xs font-semibold transition-colors duration-200 active:scale-95" onclick="confirmDelete('${m.name}')">
+                ${iconTrash}
+              </button>
+            </div>
+          </div>`;
+      }).join('');
+    }
+
+    // ── Render Downloads ──
+    function renderDownloads(downloads) {
+      const section = document.getElementById('downloadsSection');
+      const container = document.getElementById('downloadsList');
+      
+      // Look for transitions from downloading -> completed / failed
+      for (const [modelName, info] of Object.entries(downloads)) {
+        const prevInfo = prevDownloads[modelName];
+        if (prevInfo && prevInfo.status === 'downloading' && info.status === 'completed') {
+          showToast(`Model "${modelName}" pulled successfully!`, 'success');
+          document.getElementById('pullForm').reset();
+          refreshAll();
+        } else if (prevInfo && prevInfo.status === 'downloading' && info.status === 'failed') {
+          showToast(`Pull failed for "${modelName}": ${info.error}`, 'error');
+          refreshAll();
+        }
+      }
+      
+      prevDownloads = JSON.parse(JSON.stringify(downloads)); // Save deep copy
+      
+      const activeDownloadEntries = Object.entries(downloads).filter(([_, info]) => info.status === 'downloading');
+      
+      if (activeDownloadEntries.length === 0) {
+        section.classList.add('hidden');
+        if (activeDownloadInterval) {
+          clearInterval(activeDownloadInterval);
+          activeDownloadInterval = null;
+          const btn = document.getElementById('pullBtn');
+          btn.disabled = false;
+          btn.innerHTML = `
+            <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="w-4 h-4"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5M12 15V3"/></svg>
+            <span>Pull Model</span>
+          `;
+        }
+        return;
+      }
+      
+      section.classList.remove('hidden');
+      
+      container.innerHTML = activeDownloadEntries.map(([modelName, info]) => {
+        return `
+          <div class="p-4 bg-neutral-50 dark:bg-zinc-950/40 border border-neutral-200/50 dark:border-neutral-800/50 rounded-xl flex flex-col gap-2">
+            <div class="flex justify-between items-center gap-4 min-w-0">
+              <span class="font-semibold text-neutral-900 dark:text-neutral-100 text-sm truncate">${modelName}</span>
+              <span class="text-xs font-bold text-indigo-650 dark:text-indigo-400 shrink-0">${info.progress}%</span>
+            </div>
+            <div class="w-full h-1.5 bg-neutral-200 dark:bg-zinc-800 rounded-full overflow-hidden">
+              <div class="h-full bg-gradient-to-r from-violet-600 to-indigo-650 rounded-full transition-all duration-200" style="width: ${info.progress}%"></div>
+            </div>
+            <div class="text-[10px] text-neutral-450 dark:text-neutral-500 font-medium">
+              Downloaded ${(info.downloaded_bytes / 1024 / 1024).toFixed(1)} MB / ${(info.total_bytes / 1024 / 1024).toFixed(1)} MB
+            </div>
+          </div>
+        `;
+      }).join('');
+
+      // If there are active downloads, start the polling interval if it's not already running
+      if (!activeDownloadInterval) {
+        startProgressPolling();
+      }
+    }
+
+    // ── Check Active Downloads ──
+    async function checkActiveDownloads() {
+      try {
+        const res = await fetch(`${API_BASE}/pull/progress`);
+        if (!res.ok) return;
+        const downloads = await res.json();
+        renderDownloads(downloads);
+      } catch (err) {
+        console.error('Error checking active downloads:', err);
+      }
+    }
+
+    // ── Start Progress Polling ──
+    function startProgressPolling() {
+      if (activeDownloadInterval) return;
+
+      const btn = document.getElementById('pullBtn');
+      btn.disabled = true;
+      btn.innerHTML = '<div class="w-4 h-4 border-2 border-transparent border-t-current rounded-full animate-spin shrink-0"></div> Pulling...';
+
+      activeDownloadInterval = setInterval(async () => {
+        await checkActiveDownloads();
+      }, 1000);
+    }
+
+    // ── Pull Model ──
+    async function pullModel(e) {
+      e.preventDefault();
+      const repo = document.getElementById('pullRepo').value.trim();
+      const file = document.getElementById('pullFile').value.trim();
+      const name = document.getElementById('pullName').value.trim();
+
+      if (!repo || !file) {
+        showToast('Please fill in repository and filename', 'error');
+        return;
+      }
+
+      const model = `${repo}/${file}`;
+      const body = { model };
+      if (name) body.model_name = name;
+
+      const btn = document.getElementById('pullBtn');
+      btn.disabled = true;
+      btn.innerHTML = '<div class="w-4 h-4 border-2 border-transparent border-t-current rounded-full animate-spin shrink-0"></div> Pulling...';
+
+      try {
+        const res = await fetch(`${API_BASE}/pull`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(body)
+        });
+
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        const { value } = await reader.read();
+        const firstChunk = decoder.decode(value);
+
+        if (firstChunk.startsWith('Error')) {
+          showToast(firstChunk.trim(), 'error');
+          btn.disabled = false;
+          btn.innerHTML = `
+            <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="w-4 h-4"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5M12 15V3"/></svg>
+            <span>Pull Model</span>
+          `;
+          return;
+        }
+
+        // Cancel reader connection and let the background thread handle the download
+        reader.cancel();
+
+        // Immediately check active downloads and start polling
+        await checkActiveDownloads();
+        startProgressPolling();
+      } catch (err) {
+        showToast(`Pull failed: ${err.message}`, 'error');
+        btn.disabled = false;
+        btn.innerHTML = `
+          <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="w-4 h-4"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5M12 15V3"/></svg>
+          <span>Pull Model</span>
+        `;
+      }
+    }
+
+    // ── Load / Unload / Delete ──
+    async function loadModel(name) {
+      showToast(`Loading ${name} into NPU...`, 'info');
+      try {
+        const res = await fetch(`${API_BASE}/load_model`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ model_name: name })
+        });
+        const data = await res.json();
+        if (res.ok) {
+          showToast(data.message || `${name} loaded`, 'success');
+        } else {
+          showToast(data.error || 'Load failed', 'error');
+        }
+      } catch (err) {
+        showToast(`Load failed: ${err.message}`, 'error');
+      }
+      refreshAll();
+    }
+
+    async function unloadModel(name) {
+      showToast(`Unloading ${name} from NPU...`, 'info');
+      try {
+        const res = await fetch(`${API_BASE}/unload_model`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ model_name: name })
+        });
+        const data = await res.json();
+        if (res.ok) {
+          showToast(data.message || `${name} unloaded`, 'success');
+        } else {
+          showToast(data.error || 'Unload failed', 'error');
+        }
+      } catch (err) {
+        showToast(`Unload failed: ${err.message}`, 'error');
+      }
+      refreshAll();
+    }
+
+    function confirmDelete(name) {
+      openModal(
+        'Delete Model',
+        `Are you sure you want to permanently delete "${name}"? This will remove all model files and cannot be undone.`,
+        () => deleteModel(name)
+      );
+    }
+
+    async function deleteModel(name) {
+      showToast(`Deleting ${name}...`, 'info');
+      try {
+        const res = await fetch(`${API_BASE}/rm`, {
+          method: 'DELETE',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ model: name })
+        });
+        const data = await res.json();
+        if (res.ok) {
+          showToast(data.message || `${name} deleted`, 'success');
+        } else {
+          showToast(data.error || 'Delete failed', 'error');
+        }
+      } catch (err) {
+        showToast(`Delete failed: ${err.message}`, 'error');
+      }
+      refreshAll();
+    }
+
+    // ── Quick Preset Fill ──
+    function fillPreset(repo, file, name) {
+      document.getElementById('pullRepo').value = repo;
+      document.getElementById('pullFile').value = file;
+      document.getElementById('pullName').value = name;
+      showToast(`Preset loaded for ${name}`, 'info');
+    }
+
+    // ── Refresh All ──
+    async function refreshAll() {
+      const online = await checkServerStatus();
+      if (!online) {
+        document.getElementById('statTotal').textContent = '—';
+        document.getElementById('statLoaded').textContent = '—';
+        return;
+      }
+      const [allModels, runningModels] = await Promise.all([
+        fetchAllModels(),
+        fetchRunningModels()
+      ]);
+      renderRunningModels(runningModels);
+      renderAllModels(allModels);
+
+      // Auto-detect active downloads if we aren't already polling
+      if (!activeDownloadInterval) {
+        checkActiveDownloads();
+      }
+    }
+
+    // ── Chat Interface Logic ──
+    function handleChatInputKeyDown(e) {
+      if (e.key === 'Enter' && !e.shiftKey) {
+        e.preventDefault();
+        // Request submit to submit form
+        document.getElementById('chatInput').form.dispatchEvent(new Event('submit', { cancelable: true, bubbles: true }));
+      }
+    }
+
+    function clearChat() {
+      document.getElementById('chatMessages').innerHTML = `
+        <div class="flex-1 flex flex-col items-center justify-center text-center p-8 text-neutral-400 dark:text-neutral-500" id="chatEmptyState">
+          <div class="w-8 h-8 mb-2 flex items-center justify-center text-neutral-400 dark:text-neutral-500">
+            <svg xmlns="http://www.w3.org/2000/svg" width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+          </div>
+          <div class="font-semibold text-neutral-700 dark:text-neutral-300 text-sm">Model Playground</div>
+          <div class="text-xs mt-1 max-w-xs mx-auto leading-relaxed">Select a model and start chatting to test the NPU inference directly.</div>
+        </div>
+      `;
+      chatHistory = [];
+      showToast('Chat playground cleared.', 'info');
+    }
+
+    function formatMessageContent(content) {
+      // Escape HTML tags to protect from basic scripting
+      const div = document.createElement('div');
+      div.textContent = content;
+      let text = div.innerHTML;
+
+      // Split content by code blocks
+      const parts = text.split('```');
+      for (let i = 1; i < parts.length; i += 2) {
+        const part = parts[i];
+        const lines = part.split('\n');
+        let language = '';
+        if (lines[0] && lines[0].trim().length < 15 && !lines[0].includes(' ') && lines[0].match(/^[a-zA-Z0-9#+-]+$/)) {
+          language = lines[0].trim();
+          lines.shift();
+        }
+        const code = lines.join('\n').trim();
+        parts[i] = `<div class="my-2.5 rounded-lg border border-neutral-200 dark:border-neutral-800 overflow-hidden font-mono text-xs"><div class="bg-neutral-100 dark:bg-zinc-800/80 px-3 py-1.5 text-neutral-550 dark:text-neutral-400 border-b border-neutral-200 dark:border-neutral-800 flex justify-between items-center"><span>${language || 'code'}</span></div><pre class="p-3 bg-neutral-50 dark:bg-zinc-950 text-neutral-800 dark:text-zinc-200 overflow-x-auto"><code>${code}</code></pre></div>`;
+      }
+      return parts.join('');
+    }
+
+    function appendChatMessage(role, content, isLoading = false) {
+      const container = document.getElementById('chatMessages');
+      const msgId = 'msg-' + Date.now() + '-' + Math.random().toString(36).substr(2, 9);
+      
+      const emptyState = document.getElementById('chatEmptyState');
+      if (emptyState) emptyState.classList.add('hidden');
+
+      const isUser = role === 'user';
+      const wrapper = document.createElement('div');
+      wrapper.className = `flex gap-3 max-w-[85%] ${isUser ? 'self-end flex-row-reverse' : 'self-start'}`;
+      wrapper.id = msgId;
+
+      const avatar = document.createElement('div');
+      avatar.className = `w-7 h-7 rounded-full border border-neutral-200 dark:border-neutral-800 flex items-center justify-center text-xs font-semibold shrink-0 bg-white dark:bg-zinc-900 text-neutral-500 dark:text-neutral-400`;
+      avatar.innerHTML = isUser ? iconUser : iconSparkles;
+
+      const bubble = document.createElement('div');
+      bubble.className = `p-3.5 rounded-2xl text-sm leading-relaxed ${isUser ? 'bg-neutral-900 text-white dark:bg-white dark:text-neutral-950 rounded-tr-none shadow-sm font-medium' : 'bg-neutral-50 dark:bg-zinc-950 border border-neutral-200/50 dark:border-neutral-800/50 text-neutral-800 dark:text-neutral-200 rounded-tl-none shadow-sm'}`;
+      
+      if (isLoading) {
+        bubble.innerHTML = `<div class="flex items-center gap-2 text-neutral-450 dark:text-neutral-500"><div class="w-3.5 h-3.5 border-2 border-transparent border-t-current rounded-full animate-spin"></div><span class="text-xs font-medium">Model is loading/thinking...</span></div>`;
+      } else {
+        bubble.innerHTML = formatMessageContent(content);
+      }
+
+      wrapper.appendChild(avatar);
+      wrapper.appendChild(bubble);
+      container.appendChild(wrapper);
+      
+      container.scrollTop = container.scrollHeight;
+      return msgId;
+    }
+
+    function removeAssistantLoadingState(msgId) {
+      const wrapper = document.getElementById(msgId);
+      if (!wrapper) return;
+      const bubble = wrapper.querySelector('div:last-child');
+      bubble.innerHTML = '';
+    }
+
+    function updateAssistantMessageText(msgId, content) {
+      const wrapper = document.getElementById(msgId);
+      if (!wrapper) return;
+      const bubble = wrapper.querySelector('div:last-child');
+      bubble.innerHTML = formatMessageContent(content);
+      
+      const container = document.getElementById('chatMessages');
+      container.scrollTop = container.scrollHeight;
+    }
+
+    function updateAssistantMessageError(msgId, errorText) {
+      const wrapper = document.getElementById(msgId);
+      if (!wrapper) return;
+      const bubble = wrapper.querySelector('div:last-child');
+      bubble.innerHTML = `<span class="text-rose-500 font-semibold flex items-center gap-1.5"><svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="w-4.5 h-4.5 shrink-0"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg><span>${errorText}</span></span>`;
+      
+      const container = document.getElementById('chatMessages');
+      container.scrollTop = container.scrollHeight;
+    }
+
+    async function sendChatMessage(e) {
+      if (e) e.preventDefault();
+      
+      const chatInput = document.getElementById('chatInput');
+      const select = document.getElementById('chatModelSelect');
+      const modelName = select.value;
+      const text = chatInput.value.trim();
+
+      if (!modelName) {
+        showToast('Please select a model to chat with.', 'error');
+        return;
+      }
+      if (!text) return;
+
+      // Append user message
+      appendChatMessage('user', text);
+      chatHistory.push({ role: 'user', content: text });
+      chatInput.value = '';
+
+      // Append loading assistant bubble
+      const assistantMsgId = appendChatMessage('assistant', '', true);
+
+      try {
+        const res = await fetch(`${API_BASE}/api/chat`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            model: modelName,
+            messages: chatHistory,
+            stream: true
+          })
+        });
+
+        if (!res.ok) {
+          const errorData = await res.json();
+          updateAssistantMessageError(assistantMsgId, errorData.error || 'Failed to generate response.');
+          return;
+        }
+
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
+        let assistantText = '';
+        let hasStarted = false;
+
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+
+          buffer += decoder.decode(value, { stream: true });
+          const lines = buffer.split('\n');
+          buffer = lines.pop(); // Save partial line
+
+          for (const line of lines) {
+            if (!line.trim()) continue;
+            try {
+              const data = JSON.parse(line);
+              if (data.message && data.message.content) {
+                if (!hasStarted) {
+                  hasStarted = true;
+                  removeAssistantLoadingState(assistantMsgId);
+                }
+                assistantText += data.message.content;
+                updateAssistantMessageText(assistantMsgId, assistantText);
+              }
+            } catch (e) {
+              console.error('Error parsing line:', e);
+            }
+          }
+        }
+
+        // Add assistant response to history
+        chatHistory.push({ role: 'assistant', content: assistantText });
+        
+        // Refresh running models list in case NPU loaded a model
+        refreshAll();
+
+      } catch (err) {
+        updateAssistantMessageError(assistantMsgId, `Connection error: ${err.message}`);
+      }
+    }
+
+    // ── Init ──
+    refreshAll();
+    setInterval(refreshAll, 15000);
+  </script>
+</body>
+</html>

@@ -307,9 +307,11 @@
             <div class="p-4 border-t border-neutral-100 dark:border-zinc-800/60 bg-neutral-50/50 dark:bg-zinc-950/20">
               <form class="flex gap-3" onsubmit="sendChatMessage(event)">
                 <textarea id="chatInput" placeholder="Send a message..." rows="1" class="flex-1 resize-none bg-white dark:bg-zinc-950 border border-neutral-200 dark:border-neutral-800 rounded-xl px-4 py-3 text-sm text-neutral-900 dark:text-neutral-100 placeholder-neutral-400 dark:placeholder-zinc-600 transition-all duration-200 focus:outline-none focus:border-indigo-500 dark:focus:border-indigo-400 focus:ring-2 focus:ring-indigo-500/10 dark:focus:ring-indigo-400/10" onkeydown="handleChatInputKeyDown(event)"></textarea>
-                <button type="submit" class="px-4 bg-neutral-950 dark:bg-white hover:bg-neutral-800 dark:hover:bg-neutral-100 text-white dark:text-neutral-950 rounded-xl flex items-center justify-center transition-all duration-150 active:scale-95 shadow-sm font-semibold shrink-0">
-                  Send
-                </button>
+                <div id="chatSubmitBtnContainer" class="flex shrink-0">
+                  <button type="submit" class="px-4 bg-neutral-950 dark:bg-white hover:bg-neutral-800 dark:hover:bg-neutral-100 text-white dark:text-neutral-950 rounded-xl flex items-center justify-center transition-all duration-150 active:scale-95 shadow-sm font-semibold">
+                    Send
+                  </button>
+                </div>
               </form>
               <div class="text-[10px] text-neutral-400 dark:text-neutral-500 mt-2 text-center">
                 Note: The model will auto-load into the NPU on first message if not running already.
@@ -347,6 +349,7 @@
     let activeDownloadInterval = null;
     let prevDownloads = {};
     let chatHistory = [];
+    let chatAbortController = null;
 
     // Monochrome Lucide-style Icon SVGs for Javascript renders
     const iconDisk = `<svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" class="w-3 h-3"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><polyline points="17 21 17 13 7 13 7 21"/><polyline points="7 3 7 8 15 8"/></svg>`;
@@ -1007,6 +1010,33 @@
       container.scrollTop = container.scrollHeight;
     }
 
+    function setSubmitButtonState(isGenerating) {
+      const container = document.getElementById('chatSubmitBtnContainer');
+      if (!container) return;
+      if (isGenerating) {
+        container.innerHTML = `
+          <button type="button" onclick="abortChatGeneration()" class="px-4 bg-rose-600 hover:bg-rose-700 dark:bg-rose-950/45 dark:hover:bg-rose-950/65 text-white dark:text-rose-450 border border-transparent dark:border-rose-900/30 rounded-xl flex items-center justify-center transition-all duration-150 active:scale-95 shadow-sm font-semibold gap-1.5 shrink-0">
+            <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="w-4 h-4"><rect x="4" y="4" width="16" height="16" rx="2"/></svg>
+            <span>Stop</span>
+          </button>
+        `;
+      } else {
+        container.innerHTML = `
+          <button type="submit" class="px-4 bg-neutral-950 dark:bg-white hover:bg-neutral-800 dark:hover:bg-neutral-100 text-white dark:text-neutral-950 rounded-xl flex items-center justify-center transition-all duration-150 active:scale-95 shadow-sm font-semibold shrink-0">
+            Send
+          </button>
+        `;
+      }
+    }
+
+    function abortChatGeneration() {
+      if (chatAbortController) {
+        chatAbortController.abort();
+        chatAbortController = null;
+        showToast('Generation stopped.', 'info');
+      }
+    }
+
     async function sendChatMessage(e) {
       if (e) e.preventDefault();
       
@@ -1029,6 +1059,11 @@
       // Append loading assistant bubble
       const assistantMsgId = appendChatMessage('assistant', '', true);
 
+      let assistantText = '';
+      let hasStarted = false;
+      chatAbortController = new AbortController();
+      setSubmitButtonState(true);
+
       try {
         const res = await fetch(`${API_BASE}/api/chat`, {
           method: 'POST',
@@ -1037,7 +1072,8 @@
             model: modelName,
             messages: chatHistory,
             stream: true
-          })
+          }),
+          signal: chatAbortController.signal
         });
 
         if (!res.ok) {
@@ -1049,8 +1085,6 @@
         const reader = res.body.getReader();
         const decoder = new TextDecoder();
         let buffer = '';
-        let assistantText = '';
-        let hasStarted = false;
 
         while (true) {
           const { done, value } = await reader.read();
@@ -1080,12 +1114,21 @@
 
         // Add assistant response to history
         chatHistory.push({ role: 'assistant', content: assistantText });
-        
-        // Refresh running models list in case NPU loaded a model
-        refreshAll();
 
       } catch (err) {
-        updateAssistantMessageError(assistantMsgId, `Connection error: ${err.message}`);
+        if (err.name === 'AbortError') {
+          if (!hasStarted) {
+            removeAssistantLoadingState(assistantMsgId);
+            updateAssistantMessageText(assistantMsgId, '*(Generation stopped)*');
+          }
+          chatHistory.push({ role: 'assistant', content: assistantText });
+        } else {
+          updateAssistantMessageError(assistantMsgId, `Connection error: ${err.message}`);
+        }
+      } finally {
+        chatAbortController = null;
+        setSubmitButtonState(false);
+        refreshAll();
       }
     }
 

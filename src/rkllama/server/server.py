@@ -1781,6 +1781,68 @@ def default_route():
         "github": "https://github.com/notpunhnox/rkllama"
     }), 200
 
+# NPU status helper functions
+def get_npu_load():
+    try:
+        # Try debugfs first
+        if os.path.exists("/sys/kernel/debug/rknpu/load"):
+            with open("/sys/kernel/debug/rknpu/load", "r") as f:
+                content = f.read().strip()
+            # Content example: "NPU load: Core0: 10%, Core1: 0%, Core2: 0%"
+            cores = {}
+            import re
+            matches = re.findall(r"Core(\d):\s*(\d+)%", content)
+            if matches:
+                for core_idx, val in matches:
+                    cores[f"core{core_idx}"] = int(val)
+                return cores
+    except Exception as e:
+        logger.warning(f"Failed to read NPU load from debugfs: {str(e)}")
+
+    # Fallback to devfreq NPU load
+    try:
+        if os.path.exists("/sys/class/devfreq/fdab0000.npu/load"):
+            with open("/sys/class/devfreq/fdab0000.npu/load", "r") as f:
+                content = f.read().strip()
+            # Content example: "100@1000000000Hz"
+            parts = content.split('@')
+            if parts:
+                val = int(parts[0].strip())
+                return {"core0": val, "core1": val, "core2": val}
+    except Exception as e:
+        logger.warning(f"Failed to read NPU load from devfreq: {str(e)}")
+
+    return None
+
+def get_npu_freq():
+    try:
+        if os.path.exists("/sys/class/devfreq/fdab0000.npu/cur_freq"):
+            with open("/sys/class/devfreq/fdab0000.npu/cur_freq", "r") as f:
+                return int(f.read().strip())
+    except Exception as e:
+        logger.warning(f"Failed to read NPU frequency: {str(e)}")
+    return None
+
+@app.route('/api/npu/status', methods=['GET'])
+def npu_status():
+    load = get_npu_load()
+    freq = get_npu_freq()
+    governor = "unknown"
+    try:
+        if os.path.exists("/sys/class/devfreq/fdab0000.npu/governor"):
+            with open("/sys/class/devfreq/fdab0000.npu/governor", "r") as f:
+                governor = f.read().strip()
+    except Exception:
+        pass
+
+    return jsonify({
+        "supported": load is not None,
+        "load": load or {"core0": 0, "core1": 0, "core2": 0},
+        "frequency_hz": freq or 0,
+        "governor": governor
+    }), 200
+
+
 # Launch function
 def main():
     # Define the arguments for the launch function

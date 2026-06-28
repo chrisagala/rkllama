@@ -6,6 +6,7 @@ services:
     privileged: true
     volumes:
       - /opt/rklln/models:/opt/rkllama/models
+      - /sys/kernel/debug:/sys/kernel/debug
     ports:
       # Host:Container
       - "0.0.0.0:8080:8080"

@@ -6,11 +6,17 @@ import hashlib
 import base64
 import os
 import re  # Add import for regex used in JSON extraction
+import shutil
+import tempfile
+import threading
 import rkllama.api.variables as variables
+from huggingface_hub import HfApi, hf_hub_download
 from transformers import AutoTokenizer
 from flask import jsonify, Response, stream_with_context
-from .format_utils import create_format_instruction, validate_format_response, get_tool_calls, handle_ollama_response, handle_ollama_embedding_response, get_base64_image_from_pil, get_url_image_from_pil
+from .format_utils import create_format_instruction, validate_format_response, get_tool_calls, handle_ollama_response, handle_ollama_embedding_response, get_base64_image_from_pil, get_url_image_from_pil, strtobool
 from .model_utils import get_property_modelfile
+from .context_utils import ContextOverflowError, ContextResult, fit_messages_to_context, build_prompt_cache_keys
+from .worker import WORKER_TASK_ERROR
 import rkllama.config
 
 # Check for debug mode using the improved method from config
@@ -38,42 +44,130 @@ class RequestWrapper:
 
 class EndpointHandler:
     """Base class for endpoint handlers with common functionality"""
-    
-    
+
+    _tokenizer_cache = {}
+    _tokenizer_cache_lock = threading.Lock()
+
     @staticmethod
-    def prepare_prompt(model_name, messages, system="", tools=None, enable_thinking=False, images= None):
-        """Prepare prompt with proper system handling"""
+    def _parse_bool(value, default=False):
+        if value is None:
+            return default
+        if isinstance(value, bool):
+            return value
+        return bool(strtobool(str(value)))
 
-        # Get the tokenizer configured for the model (locally or remote)
+    @staticmethod
+    def _resolve_loaded_num_ctx(model_name, max_context_len=None):
+        if max_context_len is not None and int(float(max_context_len)) > 0:
+            return int(float(max_context_len))
+        worker = variables.worker_manager_rkllm.workers.get(model_name)
+        worker_info = getattr(worker, "worker_model_info", None) if worker is not None else None
+        worker_ctx = getattr(worker_info, "num_ctx", None) if worker_info is not None else None
+        if worker_ctx is not None and int(float(worker_ctx)) > 0:
+            return int(float(worker_ctx))
+        return None
+
+    @staticmethod
+    def prepare_prompt_with_context(
+        model_name,
+        messages,
+        system="",
+        tools=None,
+        enable_thinking=False,
+        images=None,
+        options=None,
+        max_context_len=None,
+        enable_prompt_cache=None,
+    ) -> ContextResult:
+        """Prepare, sanitize, trim/validate, and tokenize a prompt against the model's context budget."""
         tokenizer = EndpointHandler.get_tokenizer(model_name)
-        supports_system_role = "raise_exception('System role not supported')" not in tokenizer.chat_template
-        
-        if system and supports_system_role:
-            prompt_messages = [{"role": "system", "content": system}] + messages
-        else:
-            prompt_messages = messages
-        
-        # Tokenize the <image> required token by rkllm
-        if images:
-            prompt_messages = EndpointHandler.add_image_tag_to_last_user_message(prompt_messages,len(images))
+        opts = options or {}
 
-        # Apply the template to the message without tokenize for debuging
-        final_prompt = tokenizer.apply_chat_template(prompt_messages, tools=tools, tokenize=False, add_generation_prompt=True, enable_thinking=enable_thinking)
-        logger.debug(f"Chat Template generated:\n{final_prompt}")
+        strategy = opts.get(
+            "context_overflow_strategy",
+            rkllama.config.get("model", "context_overflow_strategy", "trim"),
+        )
+        strip_thinking = EndpointHandler._parse_bool(
+            opts.get(
+                "strip_thinking_history",
+                rkllama.config.get("model", "strip_thinking_history", True),
+            ),
+            default=True,
+        )
+        min_headroom = int(
+            float(
+                opts.get(
+                    "min_generation_headroom",
+                    rkllama.config.get("model", "min_generation_headroom", 256),
+                )
+            )
+        )
+        requested_max_new = int(
+            float(
+                opts.get(
+                    "max_new_tokens",
+                    rkllama.config.get("model", "default_max_new_tokens", 2048),
+                )
+            )
+        )
+        if enable_prompt_cache is None:
+            enable_prompt_cache = EndpointHandler._parse_bool(
+                opts.get(
+                    "enable_prompt_cache",
+                    rkllama.config.get("model", "enable_prompt_cache", True),
+                ),
+                default=True,
+            )
 
-        # Tokenize the prompt
-        tokenized = tokenizer(
-            final_prompt,
-            add_special_tokens=False,
-        )["input_ids"]
+        ctx = fit_messages_to_context(
+            tokenizer=tokenizer,
+            model_name=model_name,
+            messages=messages,
+            system=system,
+            tools=tools,
+            enable_thinking=enable_thinking,
+            images=images,
+            max_context_len=max_context_len,
+            requested_max_new_tokens=requested_max_new,
+            strategy=strategy,
+            min_headroom=min_headroom,
+            strip_thinking=strip_thinking,
+            enable_prompt_cache=enable_prompt_cache,
+        )
+        logger.debug(
+            f"Chat Template generated ({ctx.prompt_tokens}/{ctx.max_context_len} tokens, "
+            f"trimmed={ctx.trimmed_messages}, truncated={ctx.was_truncated}):\n{ctx.final_prompt}"
+        )
+        return ctx
 
-        # Get the prompt file for the chat session
-        prompt_cache_file = EndpointHandler.build_prompt_chat_session_file_id(prompt_messages)
-        logger.debug(f"Prompt Cache File expected for the model {model_name} in this session:\n{prompt_cache_file}")
+    @staticmethod
+    def prepare_prompt(
+        model_name,
+        messages,
+        system="",
+        tools=None,
+        enable_thinking=False,
+        images=None,
+        options=None,
+        max_context_len=None,
+        enable_prompt_cache=None,
+    ):
+        """Prepare prompt with proper system handling and optional context budget enforcement."""
+        ctx = EndpointHandler.prepare_prompt_with_context(
+            model_name=model_name,
+            messages=messages,
+            system=system,
+            tools=tools,
+            enable_thinking=enable_thinking,
+            images=images,
+            options=options,
+            max_context_len=max_context_len,
+            enable_prompt_cache=enable_prompt_cache,
+        )
+        prompt_cache_pair = (ctx.load_cache_file, ctx.save_cache_file) if (ctx.load_cache_file or ctx.save_cache_file) else None
+        logger.debug(f"Prompt Cache pair for model {model_name}: {prompt_cache_pair}")
+        return ctx.tokens, prompt_cache_pair, ctx.final_prompt
 
-        # Return the tokens
-        return tokenized, prompt_cache_file, final_prompt
-    
     @staticmethod
     def add_image_tag_to_last_user_message(messages, num_images = 1):
         for msg in reversed(messages):
@@ -82,30 +176,177 @@ class EndpointHandler:
                 return messages
         return messages  # no user message found
 
+    _TOKENIZER_FILES = (
+        "tokenizer.json",
+        "tokenizer_config.json",
+        "chat_template.jinja",
+        "special_tokens_map.json",
+        "tokenizer.model",
+        "vocab.json",
+        "merges.txt",
+        "added_tokens.json",
+        "spiece.model",
+        "sentencepiece.bpe.model",
+        "tiktoken.model",
+    )
+    _VOCAB_INDICATOR_FILES = {
+        "tokenizer.json",
+        "tokenizer.model",
+        "vocab.json",
+        "spiece.model",
+        "sentencepiece.bpe.model",
+        "tiktoken.model",
+    }
+
+    @staticmethod
+    def _normalize_tokenizer_config(tokenizer_dir):
+        """Normalize transformers 5.x tokenizer_config.json fields (e.g. list extra_special_tokens) for 4.x compatibility."""
+        cfg_path = os.path.join(tokenizer_dir, "tokenizer_config.json")
+        if not os.path.isfile(cfg_path):
+            return
+        try:
+            with open(cfg_path, "r", encoding="utf-8") as f:
+                cfg = json.load(f)
+            if isinstance(cfg.get("extra_special_tokens"), list):
+                extra = cfg.pop("extra_special_tokens")
+                existing = cfg.get("additional_special_tokens") or []
+                if isinstance(existing, list):
+                    cfg["additional_special_tokens"] = list(dict.fromkeys(existing + extra))
+                else:
+                    cfg["additional_special_tokens"] = extra
+                with open(cfg_path, "w", encoding="utf-8") as f:
+                    json.dump(cfg, f, indent=2)
+                logger.info(f"Normalized list-typed extra_special_tokens in {cfg_path}")
+        except Exception as e:
+            logger.warning(f"Failed to normalize {cfg_path}: {e}")
+
+    @staticmethod
+    def _resolve_tokenizer_repo(repo_id):
+        """Return repo_id if it contains tokenizer files, otherwise resolve its HuggingFace card base_model."""
+        api = HfApi()
+        try:
+            repo_files = set(api.list_repo_files(repo_id))
+        except Exception as e:
+            logger.warning(f"Could not list files for HuggingFace repo '{repo_id}': {e}")
+            return repo_id, None
+
+        if repo_files & EndpointHandler._VOCAB_INDICATOR_FILES:
+            return repo_id, repo_files
+
+        # Many community .rkllm repos omit tokenizer files and declare base_model in README frontmatter
+        try:
+            info = api.model_info(repo_id)
+            card_data = getattr(info, "card_data", None)
+            base_model = None
+            if card_data is not None:
+                if hasattr(card_data, "get"):
+                    base_model = card_data.get("base_model")
+                else:
+                    base_model = getattr(card_data, "base_model", None)
+            if isinstance(base_model, list):
+                base_model = next((b for b in base_model if isinstance(b, str) and b.strip()), None)
+            if isinstance(base_model, str) and base_model.strip():
+                base_model = base_model.strip()
+                logger.info(
+                    f"No tokenizer files found in '{repo_id}'; falling back to base_model '{base_model}'"
+                )
+                try:
+                    base_files = set(api.list_repo_files(base_model))
+                except Exception:
+                    base_files = None
+                return base_model, base_files
+        except Exception as e:
+            logger.warning(f"Failed to resolve base_model for '{repo_id}': {e}")
+
+        return repo_id, repo_files
+
+    @staticmethod
+    def _load_and_save_tokenizer_from_hf(repo_id, local_tokenizer_path):
+        source_repo, repo_files = EndpointHandler._resolve_tokenizer_repo(repo_id)
+        try:
+            tokenizer = AutoTokenizer.from_pretrained(source_repo, trust_remote_code=True)
+            tokenizer.save_pretrained(local_tokenizer_path)
+            return tokenizer
+        except Exception as primary_err:
+            logger.warning(
+                f"Direct AutoTokenizer.from_pretrained('{source_repo}') failed ({primary_err}); "
+                "retrying with normalized tokenizer files."
+            )
+
+        # Fallback: download tokenizer files into a temp dir, normalize config for transformers 4.x, and load
+        files_to_fetch = (
+            [f for f in EndpointHandler._TOKENIZER_FILES if f in repo_files]
+            if repo_files is not None
+            else list(EndpointHandler._TOKENIZER_FILES)
+        )
+        if not files_to_fetch:
+            raise RuntimeError(
+                f"No tokenizer files found in '{repo_id}'"
+                + (f" or base_model '{source_repo}'" if source_repo != repo_id else "")
+                + ". Set HUGGINGFACE_PATH in Modelfile to a repo containing tokenizer files."
+            )
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            copied_any = False
+            for fname in files_to_fetch:
+                try:
+                    downloaded = hf_hub_download(source_repo, fname)
+                    shutil.copy2(downloaded, os.path.join(tmp_dir, fname))
+                    copied_any = True
+                except Exception:
+                    continue
+
+            if not copied_any:
+                raise RuntimeError(f"Failed to download tokenizer files from '{source_repo}'.")
+
+            EndpointHandler._normalize_tokenizer_config(tmp_dir)
+            tokenizer = AutoTokenizer.from_pretrained(tmp_dir, trust_remote_code=True)
+            os.makedirs(local_tokenizer_path, exist_ok=True)
+            tokenizer.save_pretrained(local_tokenizer_path)
+            # Preserve standalone chat_template.jinja if present in source repo
+            jinja_src = os.path.join(tmp_dir, "chat_template.jinja")
+            jinja_dst = os.path.join(local_tokenizer_path, "chat_template.jinja")
+            if os.path.isfile(jinja_src) and not os.path.isfile(jinja_dst):
+                shutil.copy2(jinja_src, jinja_dst)
+            EndpointHandler._normalize_tokenizer_config(local_tokenizer_path)
+            return tokenizer
+
     @staticmethod
     def get_tokenizer(model_name):
-        """Get the tokenizer for the model. First try to get from local filesystem and then from HF"""
+        """Get the tokenizer for the model with in-memory caching. First try local filesystem, then HF."""
+        models_dir = rkllama.config.get_path("models")
+        cache_key = (models_dir, model_name)
+
+        with EndpointHandler._tokenizer_cache_lock:
+            cached = EndpointHandler._tokenizer_cache.get(cache_key)
+            if cached is not None:
+                return cached
 
         # Construct the path for the local tokenizer
-        local_tokenizer_path = os.path.join(rkllama.config.get_path("models"),model_name, "tokenizer")
+        local_tokenizer_path = os.path.join(models_dir, model_name, "tokenizer")
         
         if not os.path.isdir(local_tokenizer_path):
             logger.debug("Local Tokenizer doesn't exists!")
 
-            # Get model specific tokenizer from Huggin Face specified in Modelfile
-            model_in_hf = get_property_modelfile(model_name, "HUGGINGFACE_PATH", rkllama.config.get_path("models")).replace('"', '').replace("'", "")
+            # Get model specific tokenizer from Hugging Face specified in Modelfile
+            raw_hf = get_property_modelfile(model_name, "HUGGINGFACE_PATH", models_dir)
+            if not raw_hf:
+                raise ValueError(
+                    f"HUGGINGFACE_PATH is not configured in Modelfile for model '{model_name}'."
+                )
+            model_in_hf = raw_hf.replace('"', '').replace("'", "").strip()
             logger.info(f"Download the tokenizer only one time from Hugging face repo: {model_in_hf}")
             
-            # Get the tokenizer configured for the model
-            tokenizer = AutoTokenizer.from_pretrained(model_in_hf, trust_remote_code=True)
-
-            # Save to the disk the local tokenizer for future use
-            tokenizer.save_pretrained(local_tokenizer_path)
+            tokenizer = EndpointHandler._load_and_save_tokenizer_from_hf(model_in_hf, local_tokenizer_path)
 
         else:     
             logger.debug("Local Tokenizer found! Using it...")
+            EndpointHandler._normalize_tokenizer_config(local_tokenizer_path)
             # Get the local tokenizer for the model
             tokenizer = AutoTokenizer.from_pretrained(local_tokenizer_path, trust_remote_code=True)    
+
+        with EndpointHandler._tokenizer_cache_lock:
+            EndpointHandler._tokenizer_cache[cache_key] = tokenizer
 
         # Return the tokenizer
         return tokenizer
@@ -178,7 +419,7 @@ class ChatEndpointHandler(EndpointHandler):
     """Handler for /api/chat endpoint requests"""
     
     @staticmethod
-    def format_streaming_chunk(model_name, token, is_final=False, metrics=None, format_data=None, tool_calls=None):
+    def format_streaming_chunk(model_name, token, is_final=False, metrics=None, format_data=None, tool_calls=None, context_info=None):
         """Format a streaming chunk for chat endpoint"""
         chunk = {
             "model": model_name,
@@ -199,20 +440,31 @@ class ChatEndpointHandler(EndpointHandler):
         if is_final:
             chunk["done_reason"] = "stop" if not tool_calls else "tool_calls"
             if metrics:
+                prompt_tokens = metrics.get("prompt_tokens", 0)
+                if not prompt_tokens and context_info:
+                    prompt_tokens = context_info.get("prompt_tokens_estimated", 0)
                 chunk.update({
                     "total_duration": metrics.get("total", 0)  if metrics.get("total", 0) is not None else 0,
                     "load_duration": metrics.get("load", 0)  if metrics.get("load", 0) is not None else 0,
-                    "prompt_eval_count": metrics.get("prompt_tokens", 0) if metrics.get("prompt_tokens", 0) is not None else 0,
+                    "prompt_eval_count": prompt_tokens if prompt_tokens is not None else 0,
                     "prompt_eval_duration": metrics.get("prompt_eval", 0) if metrics.get("prompt_eval", 0) is not None else 0,
                     "eval_count": metrics.get("token_count", 0) if metrics.get("token_count", 0) is not None else 0,
                     "eval_duration": metrics.get("eval", 0) if metrics.get("eval", 0) is not None else 0
                 })
+            if context_info:
+                if context_info.get("context_length") is not None:
+                    chunk["context_length"] = context_info["context_length"]
+                chunk["context_trimmed_messages"] = context_info.get("context_trimmed_messages", 0)
+                chunk["context_truncated"] = bool(context_info.get("context_truncated", False))
                 
         return chunk
     
     @staticmethod
-    def format_complete_response(model_name, complete_text, metrics, format_data=None):
+    def format_complete_response(model_name, complete_text, metrics, format_data=None, context_info=None):
         """Format a complete non-streaming response for chat endpoint"""
+        prompt_tokens = metrics.get("prompt_tokens", 0)
+        if not prompt_tokens and context_info:
+            prompt_tokens = context_info.get("prompt_tokens_estimated", 0)
         response = {
             "model": model_name,
             "created_at": datetime.datetime.now().strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
@@ -225,11 +477,17 @@ class ChatEndpointHandler(EndpointHandler):
             "done": True,
             "total_duration": metrics.get("total", 0)  if metrics.get("total", 0) is not None else 0,
             "load_duration": metrics.get("load", 0)  if metrics.get("load", 0) is not None else 0,
-            "prompt_eval_count": metrics.get("prompt_tokens", 0) if metrics.get("prompt_tokens", 0) is not None else 0,
+            "prompt_eval_count": prompt_tokens if prompt_tokens is not None else 0,
             "prompt_eval_duration": metrics.get("prompt_eval", 0) if metrics.get("prompt_eval", 0) is not None else 0,
             "eval_count": metrics.get("token_count", 0) if metrics.get("token_count", 0) is not None else 0,
             "eval_duration": metrics.get("eval", 0) if metrics.get("eval", 0) is not None else 0
         }
+
+        if context_info:
+            if context_info.get("context_length") is not None:
+                response["context_length"] = context_info["context_length"]
+            response["context_trimmed_messages"] = context_info.get("context_trimmed_messages", 0)
+            response["context_truncated"] = bool(context_info.get("context_truncated", False))
 
         if format_data and "tool_call" in format_data:
             response["message"]["tool_calls"] = format_data["tool_call"]
@@ -237,8 +495,8 @@ class ChatEndpointHandler(EndpointHandler):
         return response
         
     @classmethod
-    def handle_request(cls, model_name, messages, system="", stream=True, format_spec=None, options=None, tools=None, enable_thinking=False, is_openai_request=False, images=None):
-        """Process a chat request with proper format handling"""
+    def handle_request(cls, model_name, messages, system="", stream=True, format_spec=None, options=None, tools=None, enable_thinking=False, is_openai_request=False, images=None, max_context_len=None):
+        """Process a chat request with proper format and context-budget handling"""
         
         original_system = variables.system
         if system:
@@ -246,34 +504,69 @@ class ChatEndpointHandler(EndpointHandler):
             
         try:
             variables.global_status = -1
+            work_messages = [dict(m) for m in messages]
             
             if format_spec:
                 format_instruction = create_format_instruction(format_spec)
                 if format_instruction:
-                    for i in range(len(messages) - 1, -1, -1):
-                        if messages[i]["role"] == "user":
-                            messages[i]["content"] += format_instruction
+                    for i in range(len(work_messages) - 1, -1, -1):
+                        if work_messages[i].get("role") == "user":
+                            work_messages[i]["content"] = (work_messages[i].get("content") or "") + format_instruction
                             break
-            
-            
-            # If Multimodal request, do not use tokenizer
-            final_prompt = None
-            prompt_cache_file = None
-            if not images:    
-                # Create the final prompt for token input requests
-                final_prompt, prompt_cache_file, _ = cls.prepare_prompt(model_name, messages, system, tools, enable_thinking, images)
-            
+
+            resolved_ctx = cls._resolve_loaded_num_ctx(model_name, max_context_len)
+
+            try:
+                ctx = cls.prepare_prompt_with_context(
+                    model_name=model_name,
+                    messages=work_messages,
+                    system=system,
+                    tools=tools,
+                    enable_thinking=enable_thinking,
+                    images=images,
+                    options=options,
+                    max_context_len=resolved_ctx,
+                )
+            except ContextOverflowError as exc:
+                logger.warning(f"Context overflow for model '{model_name}': {exc}")
+                return jsonify({
+                    "error": str(exc),
+                    "prompt_tokens": exc.prompt_tokens,
+                    "max_context_len": exc.max_context_len,
+                    "input_budget": exc.input_budget,
+                }), 400
+
+            effective_options = dict(options or {})
+            effective_options["max_new_tokens"] = ctx.effective_max_new_tokens
+            prompt_cache_pair = (ctx.load_cache_file, ctx.save_cache_file) if (ctx.load_cache_file or ctx.save_cache_file) else None
+            context_info = {
+                "context_length": ctx.max_context_len,
+                "context_trimmed_messages": ctx.trimmed_messages,
+                "context_truncated": ctx.was_truncated,
+                "prompt_tokens_estimated": ctx.prompt_tokens,
+            }
+
+            # If Multimodal request, pass formatted string; otherwise pass token IDs
+            if not images:
+                final_prompt = ctx.tokens
             else:
                 if DEBUG_MODE:
-                    logger.debug(f"Multimodal request detected. Skipping tokenization.")
-                
-                # Create the final prompt for text only requests
-                _ , prompt_cache_file , final_prompt = cls.prepare_prompt(model_name, messages, system, tools, enable_thinking, images)
+                    logger.debug("Multimodal request detected. Skipping tokenization.")
+                final_prompt = ctx.final_prompt
             
             # Ollama request handling 
             if stream:
-                ollama_chunk = cls.handle_streaming(model_name, final_prompt, 
-                                          format_spec, tools, enable_thinking, images, prompt_cache_file, options)
+                ollama_chunk = cls.handle_streaming(
+                    model_name,
+                    final_prompt,
+                    format_spec,
+                    tools,
+                    enable_thinking,
+                    images,
+                    prompt_cache_pair,
+                    effective_options,
+                    context_info=context_info,
+                )
                 if is_openai_request:
 
                     # Use unified handler
@@ -285,10 +578,19 @@ class ChatEndpointHandler(EndpointHandler):
                 # Return Ollama streaming response
                 return ollama_chunk
             else:
-                ollama_response, code =  cls.handle_complete(model_name, final_prompt, 
-                                         format_spec, tools, enable_thinking,images, prompt_cache_file, options)
+                ollama_response, code = cls.handle_complete(
+                    model_name,
+                    final_prompt,
+                    format_spec,
+                    tools,
+                    enable_thinking,
+                    images,
+                    prompt_cache_pair,
+                    effective_options,
+                    context_info=context_info,
+                )
                 
-                if is_openai_request:
+                if is_openai_request and code == 200:
                     # Convert Ollama response to OpenAI format
                     ollama_response = handle_ollama_response(ollama_response, stream=stream, is_chat=True)
 
@@ -299,7 +601,7 @@ class ChatEndpointHandler(EndpointHandler):
             variables.system = original_system
             
     @classmethod
-    def handle_streaming(cls, model_name, final_prompt, format_spec, tools, enable_thinking, images=None, prompt_cache_file = None, options = None):
+    def handle_streaming(cls, model_name, final_prompt, format_spec, tools, enable_thinking, images=None, prompt_cache_file = None, options = None, context_info = None):
         """Handle streaming chat response"""
 
         # Check if multimodal or text only
@@ -339,126 +641,149 @@ class ChatEndpointHandler(EndpointHandler):
             final_response_tokens = [] # Final answer tokens from response
             
 
-            while not thread_finished or not final_sent:
-                if parent_pipe.poll(timeout):  # Timeout in seconds
-                    token = parent_pipe.recv()
-                else:
-                    # Abort the current inference
-                    variables.worker_manager_rkllm.workers[model_name].abort_flag.value = True
-                    
-                    # Raise Exception
-                    logger.error(f"No response received by the Worker of the model {model_name} in {timeout} seconds.")
-                    
-                    # Send message to the user
-                    token=f"Aborted inference by Timeout ({timeout} seconds). Try again."
-
-                    # Set finished state of the thread inference
-                    thread_finished = True
-
-                # Checking if finished inference
-                if isinstance(token, tuple):      
-                    thread_finished = True
-                    # Get the stats from the inference
-                    _, prompt_token_count, token_count, prompt_eval, eval = token
-
-                    # CLose the parent pipe
-                    parent_pipe.close()
-            
-                if not thread_finished:
-                    count += 1
-                    
-                    if count == 1:
-                        prompt_eval_time = time.time()
-                        
-                        if thinking and "<think>" not in token.lower():
-                            thinking_response_tokens.append(token)
-                            token = "<think>" + token # Ensure correct initial format token <think>
+            try:
+                while not thread_finished or not final_sent:
+                    if parent_pipe.poll(timeout):  # Timeout in seconds
+                        token = parent_pipe.recv()
                     else:
-                        if thinking:
-                            if "</think>" in token.lower():
-                                thinking = False
-                            else:
-                                thinking_response_tokens.append(token)        
-                    
-                    complete_text += token
-                    response_tokens.append(token)
-
-                    if not thinking and token != "</think>": 
-                        final_response_tokens.append(token)
-                    
-                    if not tool_calls:
-                        if len(final_response_tokens) > max_token_to_wait_for_tool_call or not tools:
-                            if variables.global_status != 1:
-                                chunk = cls.format_streaming_chunk(model_name=model_name, token=token)
-                                yield f"{json.dumps(chunk)}\n"
-                            else:
-                                pass
-                        elif len(final_response_tokens) == max_token_to_wait_for_tool_call:
-                            if variables.global_status != 1:
-                                
-                                for temp_token in response_tokens:
-                                    time.sleep(0.1) # Simulate delay to stream previos tokens
-                                    chunk = cls.format_streaming_chunk(model_name=model_name, token=temp_token)
-                                    yield f"{json.dumps(chunk)}\n"
-                            else:
-                                pass 
-                        elif len(final_response_tokens)  < max_token_to_wait_for_tool_call:
-                            if variables.global_status != 1:
-                                # Check if tool call founded in th first tokens in the response
-                                tool_calls = "<tool_call>" in token
-                                
-                            else:
-                                pass 
-            
-                if thread_finished and not final_sent:
-                    final_sent = True
-
-                    # Final check for tool calls in the complete response
-                    if tools:
-                        json_tool_calls = get_tool_calls("".join(final_response_tokens))
+                        # Abort the current inference
+                        worker = variables.worker_manager_rkllm.workers.get(model_name)
+                        if worker is not None:
+                            worker.abort_flag.value = True
                         
-                        # Last check for non standard <tool_call> token and tools calls only when finished before the wait token time
-                        if len(final_response_tokens) < max_token_to_wait_for_tool_call:
-                            if not tool_calls and json_tool_calls:
-                                tool_calls = True
+                        # Raise Exception
+                        logger.error(f"No response received by the Worker of the model {model_name} in {timeout} seconds.")
+                        
+                        # Send message to the user
+                        token=f"Aborted inference by Timeout ({timeout} seconds). Try again."
 
-                    # If tool calls detected, send them as final response
-                    if tools and tool_calls:
-                        chunk_tool_call = cls.format_streaming_chunk(model_name=model_name, token=json_tool_calls, tool_calls=tool_calls)
-                        yield f"{json.dumps(chunk_tool_call)}\n"
-                    elif len(final_response_tokens)  < max_token_to_wait_for_tool_call: 
-                        for temp_token in response_tokens:
-                              time.sleep(0.1) # Simulate delay to stream previos tokens
-                              chunk = cls.format_streaming_chunk(model_name=model_name, token=temp_token,tool_calls=tool_calls)
-                              yield f"{json.dumps(chunk)}\n"
+                        # Set finished state of the thread inference
+                        thread_finished = True
 
-                    metrics = cls.calculate_durations(start_time, prompt_eval_time)
-                    metrics["prompt_tokens"] = prompt_token_count
-                    metrics["token_count"] = token_count
-                    metrics["prompt_eval"] = prompt_eval 
-                    metrics["eval"] = eval
-                    
-                    format_data = None
-                    if format_spec and complete_text:
-                        success, parsed_data, error, cleaned_json = validate_format_response(complete_text, format_spec)
-                        if success and parsed_data:
-                            format_type = (
-                                format_spec.get("type", "") if isinstance(format_spec, dict) 
-                                else "json"
-                            )
-                            format_data = {
-                                "format_type": format_type,
-                                "parsed": parsed_data,
-                                "cleaned_json": cleaned_json
-                            }
-                    final_chunk = cls.format_streaming_chunk(model_name=model_name, token="", is_final=True, metrics=metrics, format_data=format_data,tool_calls=tool_calls)
-                    yield f"{json.dumps(final_chunk)}\n"
+                    # Checking if worker encountered a runtime error
+                    if token == WORKER_TASK_ERROR:
+                        thread_finished = True
+                        final_sent = True
+                        try:
+                            parent_pipe.close()
+                        except Exception:
+                            pass
+                        yield f"{json.dumps({'error': f'Inference failed in RKLLM runtime for model {model_name}.', 'done': True})}\n"
+                        break
+
+                    # Checking if finished inference
+                    if isinstance(token, tuple):      
+                        thread_finished = True
+                        # Get the stats from the inference
+                        _, prompt_token_count, token_count, prompt_eval, eval = token
+
+                        # Close the parent pipe
+                        parent_pipe.close()
+                
+                    if not thread_finished:
+                        count += 1
+                        
+                        if count == 1:
+                            prompt_eval_time = time.time()
+                            
+                            if thinking and "<think>" not in token.lower():
+                                thinking_response_tokens.append(token)
+                                token = "<think>" + token # Ensure correct initial format token <think>
+                        else:
+                            if thinking:
+                                if "</think>" in token.lower():
+                                    thinking = False
+                                else:
+                                    thinking_response_tokens.append(token)        
+                        
+                        complete_text += token
+                        response_tokens.append(token)
+
+                        if not thinking and token != "</think>": 
+                            final_response_tokens.append(token)
+                        
+                        if not tool_calls:
+                            if len(final_response_tokens) > max_token_to_wait_for_tool_call or not tools:
+                                if variables.global_status != 1:
+                                    chunk = cls.format_streaming_chunk(model_name=model_name, token=token)
+                                    yield f"{json.dumps(chunk)}\n"
+                                else:
+                                    pass
+                            elif len(final_response_tokens) == max_token_to_wait_for_tool_call:
+                                if variables.global_status != 1:
+                                    
+                                    for temp_token in response_tokens:
+                                        time.sleep(0.1) # Simulate delay to stream previos tokens
+                                        chunk = cls.format_streaming_chunk(model_name=model_name, token=temp_token)
+                                        yield f"{json.dumps(chunk)}\n"
+                                else:
+                                    pass 
+                            elif len(final_response_tokens)  < max_token_to_wait_for_tool_call:
+                                if variables.global_status != 1:
+                                    # Check if tool call founded in th first tokens in the response
+                                    tool_calls = "<tool_call>" in token
+                                    
+                                else:
+                                    pass 
+                
+                    if thread_finished and not final_sent:
+                        final_sent = True
+
+                        # Final check for tool calls in the complete response
+                        if tools:
+                            json_tool_calls = get_tool_calls("".join(final_response_tokens))
+                            
+                            # Last check for non standard <tool_call> token and tools calls only when finished before the wait token time
+                            if len(final_response_tokens) < max_token_to_wait_for_tool_call:
+                                if not tool_calls and json_tool_calls:
+                                    tool_calls = True
+
+                        # If tool calls detected, send them as final response
+                        if tools and tool_calls:
+                            chunk_tool_call = cls.format_streaming_chunk(model_name=model_name, token=json_tool_calls, tool_calls=tool_calls)
+                            yield f"{json.dumps(chunk_tool_call)}\n"
+                        elif len(final_response_tokens)  < max_token_to_wait_for_tool_call: 
+                            for temp_token in response_tokens:
+                                  time.sleep(0.1) # Simulate delay to stream previos tokens
+                                  chunk = cls.format_streaming_chunk(model_name=model_name, token=temp_token,tool_calls=tool_calls)
+                                  yield f"{json.dumps(chunk)}\n"
+
+                        metrics = cls.calculate_durations(start_time, prompt_eval_time)
+                        metrics["prompt_tokens"] = prompt_token_count
+                        metrics["token_count"] = token_count
+                        metrics["prompt_eval"] = prompt_eval 
+                        metrics["eval"] = eval
+                        
+                        format_data = None
+                        if format_spec and complete_text:
+                            success, parsed_data, error, cleaned_json = validate_format_response(complete_text, format_spec)
+                            if success and parsed_data:
+                                format_type = (
+                                    format_spec.get("type", "") if isinstance(format_spec, dict) 
+                                    else "json"
+                                )
+                                format_data = {
+                                    "format_type": format_type,
+                                    "parsed": parsed_data,
+                                    "cleaned_json": cleaned_json
+                                }
+                        final_chunk = cls.format_streaming_chunk(model_name=model_name, token="", is_final=True, metrics=metrics, format_data=format_data, tool_calls=tool_calls, context_info=context_info)
+                        yield f"{json.dumps(final_chunk)}\n"
+            finally:
+                if not thread_finished:
+                    worker = variables.worker_manager_rkllm.workers.get(model_name)
+                    if worker is not None:
+                        worker.abort_flag.value = True
+                    try:
+                        parent_pipe.close()
+                    except Exception:
+                        pass
                     
         return Response(generate(), content_type='application/x-ndjson')
     
 
     @classmethod
-    def handle_complete(cls, model_name, final_prompt, format_spec, tools, enable_thinking, images=None, prompt_cache_file = None, options = None):
+    def handle_complete(cls, model_name, final_prompt, format_spec, tools, enable_thinking, images=None, prompt_cache_file = None, options = None, context_info = None):
         """Handle complete non-streaming chat response"""
         
         start_time = time.time()
@@ -500,6 +825,13 @@ class ChatEndpointHandler(EndpointHandler):
                 # Set finished state of the thread inference
                 thread_finished = True
  
+            if token == WORKER_TASK_ERROR:
+                try:
+                    parent_pipe.close()
+                except Exception:
+                    pass
+                return jsonify({"error": f"Inference failed in RKLLM runtime for model {model_name}."}), 500
+
             # Checking if finished inference
             if isinstance(token, tuple):    
                 thread_finished = True
@@ -550,7 +882,7 @@ class ChatEndpointHandler(EndpointHandler):
                    "tool_call": tool_calls
            }
 
-        response = cls.format_complete_response(model_name, complete_text, metrics, format_data)
+        response = cls.format_complete_response(model_name, complete_text, metrics, format_data, context_info=context_info)
         return jsonify(response), 200
 
 
@@ -558,7 +890,7 @@ class GenerateEndpointHandler(EndpointHandler):
     """Handler for /api/generate endpoint requests"""
     
     @staticmethod
-    def format_streaming_chunk(model_name, token, is_final=False, metrics=None, format_data=None, tool_calls=None):
+    def format_streaming_chunk(model_name, token, is_final=False, metrics=None, format_data=None, tool_calls=None, context_info=None):
         """Format a streaming chunk for generate endpoint"""
         chunk = {
             "model": model_name,
@@ -575,20 +907,31 @@ class GenerateEndpointHandler(EndpointHandler):
         if is_final:
             chunk["done_reason"] = "stop" if not tool_calls else "tool_calls"
             if metrics:
+                prompt_tokens = metrics.get("prompt_tokens", 0)
+                if not prompt_tokens and context_info:
+                    prompt_tokens = context_info.get("prompt_tokens_estimated", 0)
                 chunk.update({
                     "total_duration": metrics.get("total", 0)  if metrics.get("total", 0) is not None else 0,
                     "load_duration": metrics.get("load", 0)  if metrics.get("load", 0) is not None else 0,
-                    "prompt_eval_count": metrics.get("prompt_tokens", 0) if metrics.get("prompt_tokens", 0) is not None else 0,
+                    "prompt_eval_count": prompt_tokens if prompt_tokens is not None else 0,
                     "prompt_eval_duration": metrics.get("prompt_eval", 0) if metrics.get("prompt_eval", 0) is not None else 0,
                     "eval_count": metrics.get("token_count", 0) if metrics.get("token_count", 0) is not None else 0,
                     "eval_duration": metrics.get("eval", 0) if metrics.get("eval", 0) is not None else 0
                 })
+            if context_info:
+                if context_info.get("context_length") is not None:
+                    chunk["context_length"] = context_info["context_length"]
+                chunk["context_trimmed_messages"] = context_info.get("context_trimmed_messages", 0)
+                chunk["context_truncated"] = bool(context_info.get("context_truncated", False))
 
         return chunk
     
     @staticmethod
-    def format_complete_response(model_name, complete_text, metrics, format_data=None):
+    def format_complete_response(model_name, complete_text, metrics, format_data=None, context_info=None):
         """Format a complete non-streaming response for generate endpoint"""
+        prompt_tokens = metrics.get("prompt_tokens", 0)
+        if not prompt_tokens and context_info:
+            prompt_tokens = context_info.get("prompt_tokens_estimated", 0)
         response = {
             "model": model_name,
             "created_at": datetime.datetime.now().strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
@@ -598,18 +941,24 @@ class GenerateEndpointHandler(EndpointHandler):
             "done": True,
             "total_duration": metrics.get("total", 0)  if metrics.get("total", 0) is not None else 0,
             "load_duration": metrics.get("load", 0)  if metrics.get("load", 0) is not None else 0,
-            "prompt_eval_count": metrics.get("prompt_tokens", 0) if metrics.get("prompt_tokens", 0) is not None else 0,
+            "prompt_eval_count": prompt_tokens if prompt_tokens is not None else 0,
             "prompt_eval_duration": metrics.get("prompt_eval", 0) if metrics.get("prompt_eval", 0) is not None else 0,
             "eval_count": metrics.get("token_count", 0) if metrics.get("token_count", 0) is not None else 0,
             "eval_duration": metrics.get("eval", 0) if metrics.get("eval", 0) is not None else 0,
             "context": []
         }
+
+        if context_info:
+            if context_info.get("context_length") is not None:
+                response["context_length"] = context_info["context_length"]
+            response["context_trimmed_messages"] = context_info.get("context_trimmed_messages", 0)
+            response["context_truncated"] = bool(context_info.get("context_truncated", False))
         
         return response
     
     @classmethod
-    def handle_request(cls, model_name, prompt, system="", stream=True, format_spec=None, options=None,enable_thinking=False, is_openai_request=False, images=None):
-        """Process a generate request with proper format handling"""
+    def handle_request(cls, model_name, prompt, system="", stream=True, format_spec=None, options=None, enable_thinking=False, is_openai_request=False, images=None, max_context_len=None):
+        """Process a generate request with proper format and context-budget handling"""
         messages = [{"role": "user", "content": prompt}]
         
         original_system = variables.system
@@ -630,23 +979,55 @@ class GenerateEndpointHandler(EndpointHandler):
                         logger.debug(f"Adding format instruction to prompt: {format_instruction}")
                     messages[0]["content"] += format_instruction
 
-            
-            # If Multimodal request, do not use tokenizer
-            final_prompt = None
-            if not images:    
-                # Create the final prompts for token input requests
-                final_prompt, _, _ = cls.prepare_prompt(model_name=model_name, messages=messages, system=system,enable_thinking=enable_thinking, images=images)
+            resolved_ctx = cls._resolve_loaded_num_ctx(model_name, max_context_len)
+            try:
+                ctx = cls.prepare_prompt_with_context(
+                    model_name=model_name,
+                    messages=messages,
+                    system=system,
+                    enable_thinking=enable_thinking,
+                    images=images,
+                    options=options,
+                    max_context_len=resolved_ctx,
+                    enable_prompt_cache=False,
+                )
+            except ContextOverflowError as exc:
+                logger.warning(f"Context overflow for model '{model_name}': {exc}")
+                return jsonify({
+                    "error": str(exc),
+                    "prompt_tokens": exc.prompt_tokens,
+                    "max_context_len": exc.max_context_len,
+                    "input_budget": exc.input_budget,
+                }), 400
+
+            effective_options = dict(options or {})
+            effective_options["max_new_tokens"] = ctx.effective_max_new_tokens
+            context_info = {
+                "context_length": ctx.max_context_len,
+                "context_trimmed_messages": ctx.trimmed_messages,
+                "context_truncated": ctx.was_truncated,
+                "prompt_tokens_estimated": ctx.prompt_tokens,
+            }
+
+            if not images:
+                final_prompt = ctx.tokens
             else:
                 if DEBUG_MODE:
-                    logger.debug(f"Multimodal request detected. Skipping tokenization.")
-
-                # Create the final prompt for text only requests
-                _ , _, final_prompt = cls.prepare_prompt(model_name=model_name, messages=messages, system=system,enable_thinking=enable_thinking, images=images)
+                    logger.debug("Multimodal request detected. Skipping tokenization.")
+                final_prompt = ctx.final_prompt
                 
             # Ollama request handling 
             if stream:
-                ollama_chunk = cls.handle_streaming(model_name, final_prompt, 
-                                           format_spec, enable_thinking, images, None, options) # No cache for generation (it is not a chat conversation)
+                ollama_chunk = cls.handle_streaming(
+                    model_name,
+                    final_prompt,
+                    format_spec,
+                    enable_thinking,
+                    images,
+                    None,
+                    effective_options,
+                    context_info=context_info,
+                )
                 if is_openai_request:
 
                     # Use unified handler
@@ -658,10 +1039,18 @@ class GenerateEndpointHandler(EndpointHandler):
                 # Return Ollama streaming response
                 return ollama_chunk
             else:
-                ollama_response, code =  cls.handle_complete(model_name, final_prompt, 
-                                          format_spec, enable_thinking, images, None, options) # No cache for generation (it is not a chat conversation)
+                ollama_response, code = cls.handle_complete(
+                    model_name,
+                    final_prompt,
+                    format_spec,
+                    enable_thinking,
+                    images,
+                    None,
+                    effective_options,
+                    context_info=context_info,
+                )
                 
-                if is_openai_request:
+                if is_openai_request and code == 200:
                     # Convert Ollama response to OpenAI format
                     ollama_response = handle_ollama_response(ollama_response, stream=stream, is_chat=False)
 
@@ -672,7 +1061,7 @@ class GenerateEndpointHandler(EndpointHandler):
             variables.system = original_system
     
     @classmethod
-    def handle_streaming(cls, model_name, final_prompt, format_spec, enable_thinking, images=None, prompt_cache_file = None, options = None):
+    def handle_streaming(cls, model_name, final_prompt, format_spec, enable_thinking, images=None, prompt_cache_file = None, options = None, context_info = None):
         """Handle streaming generate response"""
 
         # Check if multimodal or text only
@@ -701,79 +1090,102 @@ class GenerateEndpointHandler(EndpointHandler):
 
             thread_finished = False
   
-            while not thread_finished or not final_sent:
-                if parent_pipe.poll(timeout):  # Timeout in seconds
-                    token = parent_pipe.recv()
-                else:
-                    # Abort the current inference
-                    variables.worker_manager_rkllm.workers[model_name].abort_flag.value = True
-                    
-                    # Raise Exception
-                    logger.error(f"No response received by the Worker of the model {model_name} in {timeout} seconds.")
-                    
-                    # Send message to the user
-                    token=f"Aborted inference by Timeout ({timeout} seconds). Try again." 
-
-                    # Set finished state of the thread inference
-                    thread_finished = True
-               
-                # Checking if finished inference
-                if isinstance(token, tuple):      
-                    thread_finished = True
-                    # Get the stats from the inference
-                    _, prompt_token_count, token_count, prompt_eval, eval = token
-
-                    # Close the parent pipe
-                    parent_pipe.close()
-                
-                if not thread_finished:
-                    count += 1
-
-
-                    if count == 1:
-                        prompt_eval_time = time.time()
-                        if enable_thinking and "<think>" not in token.lower():
-                            token = "<think>" + token # Ensure correct initial format token <think>
-                    
-                    complete_text += token
-                    
-                    if variables.global_status != 1:
-                        chunk = cls.format_streaming_chunk(model_name, token)
-                        yield f"{json.dumps(chunk)}\n"
+            try:
+                while not thread_finished or not final_sent:
+                    if parent_pipe.poll(timeout):  # Timeout in seconds
+                        token = parent_pipe.recv()
                     else:
+                        # Abort the current inference
+                        worker = variables.worker_manager_rkllm.workers.get(model_name)
+                        if worker is not None:
+                            worker.abort_flag.value = True
+                        
+                        # Raise Exception
+                        logger.error(f"No response received by the Worker of the model {model_name} in {timeout} seconds.")
+                        
+                        # Send message to the user
+                        token=f"Aborted inference by Timeout ({timeout} seconds). Try again." 
+
+                        # Set finished state of the thread inference
+                        thread_finished = True
+                   
+                    # Checking if worker encountered a runtime error
+                    if token == WORKER_TASK_ERROR:
+                        thread_finished = True
+                        final_sent = True
+                        try:
+                            parent_pipe.close()
+                        except Exception:
+                            pass
+                        yield f"{json.dumps({'error': f'Inference failed in RKLLM runtime for model {model_name}.', 'done': True})}\n"
+                        break
+
+                    # Checking if finished inference
+                    if isinstance(token, tuple):      
+                        thread_finished = True
+                        # Get the stats from the inference
+                        _, prompt_token_count, token_count, prompt_eval, eval = token
+
+                        # Close the parent pipe
+                        parent_pipe.close()
+                    
+                    if not thread_finished:
+                        count += 1
+
+
+                        if count == 1:
+                            prompt_eval_time = time.time()
+                            if enable_thinking and "<think>" not in token.lower():
+                                token = "<think>" + token # Ensure correct initial format token <think>
+                        
+                        complete_text += token
+                        
+                        if variables.global_status != 1:
+                            chunk = cls.format_streaming_chunk(model_name, token)
+                            yield f"{json.dumps(chunk)}\n"
+                        else:
+                            pass
+                    
+                    if thread_finished and not final_sent:
+                        final_sent = True
+                        
+                        metrics = cls.calculate_durations(start_time, prompt_eval_time)
+                        metrics["prompt_tokens"] = prompt_token_count
+                        metrics["token_count"] = token_count
+                        metrics["prompt_eval"] = prompt_eval 
+                        metrics["eval"] = eval
+                        
+                        format_data = None
+                        if format_spec and complete_text:
+                            success, parsed_data, error, cleaned_json = validate_format_response(complete_text, format_spec)
+                            if success and parsed_data:
+                                format_type = (
+                                    format_spec.get("type", "") if isinstance(format_spec, dict) 
+                                    else "json"
+                                )
+                                format_data = {
+                                    "format_type": format_type,
+                                    "parsed": parsed_data,
+                                    "cleaned_json": cleaned_json
+                                }
+                        
+                        final_chunk = cls.format_streaming_chunk(model_name, "", True, metrics, format_data, context_info=context_info)
+                        yield f"{json.dumps(final_chunk)}\n"
+            finally:
+                if not thread_finished:
+                    worker = variables.worker_manager_rkllm.workers.get(model_name)
+                    if worker is not None:
+                        worker.abort_flag.value = True
+                    try:
+                        parent_pipe.close()
+                    except Exception:
                         pass
-                
-                if thread_finished and not final_sent:
-                    final_sent = True
-                    
-                    metrics = cls.calculate_durations(start_time, prompt_eval_time)
-                    metrics["prompt_tokens"] = prompt_token_count
-                    metrics["token_count"] = token_count
-                    metrics["prompt_eval"] = prompt_eval 
-                    metrics["eval"] = eval
-                    
-                    format_data = None
-                    if format_spec and complete_text:
-                        success, parsed_data, error, cleaned_json = validate_format_response(complete_text, format_spec)
-                        if success and parsed_data:
-                            format_type = (
-                                format_spec.get("type", "") if isinstance(format_spec, dict) 
-                                else "json"
-                            )
-                            format_data = {
-                                "format_type": format_type,
-                                "parsed": parsed_data,
-                                "cleaned_json": cleaned_json
-                            }
-                    
-                    final_chunk = cls.format_streaming_chunk(model_name, "", True, metrics, format_data)
-                    yield f"{json.dumps(final_chunk)}\n"
                 
                     
         return Response(generate(), content_type='application/x-ndjson')
     
     @classmethod
-    def handle_complete(cls, model_name, final_prompt, format_spec, enable_thinking, images=None, prompt_cache_file = None, options = None):
+    def handle_complete(cls, model_name, final_prompt, format_spec, enable_thinking, images=None, prompt_cache_file = None, options = None, context_info = None):
         """Handle complete generate response"""
 
         start_time = time.time()

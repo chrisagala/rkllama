@@ -1,3 +1,4 @@
+import threading
 from rkllama.config import is_debug_mode
 from rkllama.api.worker import WorkerManager
 
@@ -16,3 +17,5 @@ stream_stats = {
     "incomplete_streams": 0  # Streams that didn't receive done=true
 }
 active_downloads = {}
+download_cancel_events = {}
+downloads_lock = threading.Lock()

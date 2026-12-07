@@ -1503,7 +1503,9 @@ def ollama_to_openai_chat(req):
             openai_req[openai_key] = options[ollama_key]
 
     if "num_predict" in options:
-        openai_req["max_tokens"] = options["num_predict"]
+        openai_req["max_tokens"] = int(options["num_predict"])
+    elif "max_new_tokens" in options:
+        openai_req["max_tokens"] = int(options["max_new_tokens"])
 
     if req.get("format") == "json":
         openai_req["response_format"] = {

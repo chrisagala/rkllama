@@ -260,7 +260,7 @@ def create_rkllama_schema() -> ConfigSchema:
     model.string("default_temperature", 0.5, "Default temperature for the model to use")
     model.string("default_enable_thinking", False, "Default Enable Thinking for the model to use")
     model.string("default_num_ctx", 4096, "Default Context Length for the model to use")
-    model.string("default_max_new_tokens", 1024, "Default Max New Tokens for the model to use")
+    model.string("default_max_new_tokens", 2048, "Default Max New Tokens for the model to use")
     model.string("default_top_k", 7, "Default Top K for the model to use")
     model.string("default_top_p", 0.5, "Default Top P for the model to use")
     model.string("default_repeat_penalty", 1.1, "Default Repeat Penalty for the model to use")
@@ -273,6 +273,11 @@ def create_rkllama_schema() -> ConfigSchema:
     model.string("max_number_models_loaded_in_memory", 9, "Max number of models allowed to be loaded simultaneously in memory")
     model.string("max_seconds_waiting_worker_response", 300, "Max number of seconds waiting for a worker response in an inference")
     model.string("max_days_prompt_cache", 1, "Max number of days to wait before delete unused prompt cache files")
+    model.string("context_overflow_strategy", "trim", "Behavior when prompt exceeds context length: 'trim' or 'error'")
+    model.boolean("strip_thinking_history", True, "Strip <think>...</think> blocks from earlier assistant turns")
+    model.integer("min_generation_headroom", 256, "Minimum output tokens reserved when trimming conversation history", min_value=16, max_value=16384)
+    model.boolean("auto_reload_on_ctx_change", False, "Automatically reload model when request num_ctx differs from loaded context length")
+    model.boolean("enable_prompt_cache", True, "Enable disk-backed RKLLM prompt KV cache reuse between chat turns")
 
     
     

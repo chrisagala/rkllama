@@ -222,7 +222,7 @@ def run_rkllm_worker(name, task_queue, result_queue, abort_flag, model_path, mod
     _set_parent_death_signal()
 
     # Initialize individual callback for each worker to prevent error from RKLLM
-    from .callback import callback_impl, global_text, last_embeddings, global_metrics
+    from .callback import callback_impl, global_text, last_embeddings, global_metrics, global_error
     from .rkllm import RKLLM
 
     # Connect the callback function between Python and C++ independently for each worker
@@ -270,6 +270,8 @@ def run_rkllm_worker(name, task_queue, result_queue, abort_flag, model_path, mod
 
             elif task == WORKER_TASK_INFERENCE:
                 logger.info(f"Running inference for model {name}...")
+                global_error[0] = False
+                global_metrics.clear()
                 # Run inference
                 thread_model = threading.Thread(target=model_rkllm.run, args=(inference_mode, model_input_type, model_input, options))
                 thread_model.start()
@@ -284,10 +286,20 @@ def run_rkllm_worker(name, task_queue, result_queue, abort_flag, model_path, mod
                         break 
 
                     tokens_processed = False
+                    pipe_broken = False
                     while len(global_text) > 0:
                         token = global_text.pop(0)
-                        child_conn.send(token)
+                        try:
+                            child_conn.send(token)
+                        except (BrokenPipeError, OSError):
+                            logger.info(f"Client pipe closed during inference for model {name}; aborting.")
+                            abort_flag.value = True
+                            pipe_broken = True
+                            break
                         tokens_processed = True
+
+                    if pipe_broken:
+                        break
 
                     # Update status of the thread
                     thread_model.join(timeout=0.001)
@@ -297,7 +309,7 @@ def run_rkllm_worker(name, task_queue, result_queue, abort_flag, model_path, mod
                     if not tokens_processed and not thread_finished:
                         time.sleep(0.001)
 
-                # Check for abort of inference
+                # Check for abort or runtime error of inference
                 if abort_flag.value:
                     # Abort the current inference of the model
                     logger.info(f"Aborting inference for model {name}...")
@@ -310,18 +322,34 @@ def run_rkllm_worker(name, task_queue, result_queue, abort_flag, model_path, mod
                     token_count=0
                     prompt_eval=0
                     eval=0
+                    try:
+                        child_conn.send((WORKER_TASK_FINISHED, prompt_token_count, token_count, prompt_eval, eval))
+                    except (BrokenPipeError, OSError):
+                        pass
+                elif global_error[0] or len(global_metrics) < 4:
+                    logger.error(f"RKLLM inference error for model {name} (global_error={global_error[0]})")
+                    global_error[0] = False
+                    model_rkllm.clear_cache()
+                    try:
+                        child_conn.send(WORKER_TASK_ERROR)
+                    except (BrokenPipeError, OSError):
+                        pass
                 else:
                     # Get the metricts of the inference
                     prompt_token_count = global_metrics[0]
                     token_count = global_metrics[1]
                     prompt_eval = global_metrics[2]
                     eval = global_metrics[3]
-                
-                # Send final signal of the inference
-                child_conn.send((WORKER_TASK_FINISHED,prompt_token_count, token_count, prompt_eval, eval))   
+                    try:
+                        child_conn.send((WORKER_TASK_FINISHED, prompt_token_count, token_count, prompt_eval, eval))
+                    except (BrokenPipeError, OSError):
+                        pass
 
                 # Close the connection
-                child_conn.close()
+                try:
+                    child_conn.close()
+                except Exception:
+                    pass
         
                 
             elif task == WORKER_TASK_EMBEDDING:
@@ -370,7 +398,7 @@ def run_rkllm_worker(name, task_queue, result_queue, abort_flag, model_path, mod
             child_conn.close()
 
 
-def run_llama_cpp_model_server(model_name, gguf_model_dir, gguf_model_path, port, base_domain_id):
+def run_llama_cpp_model_server(model_name, gguf_model_dir, gguf_model_path, port, base_domain_id, options=None):
     """
     Run an instance of llama.cpp for the required model program using subprocess.run.
     Args:
@@ -435,6 +463,18 @@ def run_llama_cpp_model_server(model_name, gguf_model_dir, gguf_model_path, port
                     cmd.append(arg)
                     if arg_value is not None and arg_value:
                         cmd.append(arg_value)
+
+        # Pass --ctx-size from options/config unless explicitly configured in config.ini [ARGS]
+        has_ctx_arg = any(a in ("--ctx-size", "-c") for a in cmd)
+        if not has_ctx_arg:
+            raw_ctx = (options or {}).get("num_ctx", rkllama.config.get("model", "default_num_ctx"))
+            if raw_ctx is not None and str(raw_ctx).strip():
+                try:
+                    ctx_val = int(float(raw_ctx))
+                    if ctx_val > 0:
+                        cmd.extend(["--ctx-size", str(ctx_val)])
+                except (ValueError, TypeError):
+                    pass
 
         # Execute the subprocess
         logger.debug(f"Subprocess to initiate: {' '.join(cmd)}")
@@ -919,8 +959,15 @@ class WorkerManager:
                 # RKNNLite library doesnt allow to specify base domain id
                 base_domain_ids = [0]
 
+            # Resolve active context length for this worker
+            raw_ctx = (options or {}).get("num_ctx", rkllama.config.get("model", "default_num_ctx"))
+            try:
+                resolved_num_ctx = int(float(raw_ctx))
+            except (ValueError, TypeError):
+                resolved_num_ctx = int(float(rkllama.config.get("model", "default_num_ctx")))
+
             # Add the worker to the dictionary of workers
-            worker_model = Worker(model_name,base_domain_ids[0],loaded_by=loaded_by)
+            worker_model = Worker(model_name, base_domain_ids[0], loaded_by=loaded_by, num_ctx=resolved_num_ctx)
 
             # Check if available meory in server
             if not self.is_memory_available_for_model(worker_model.worker_model_info.size):
@@ -1487,7 +1534,7 @@ class WorkerManager:
 
 # Class to manage the information for running RKLLM models
 class WorkerModelInfo:
-    def __init__(self, model_name, base_domain_id, loaded_by=None):
+    def __init__(self, model_name, base_domain_id, loaded_by=None, num_ctx=None):
         self.model = model_name
         self.size = get_model_size(model_name)
         self.expires_at = datetime.now() + timedelta(minutes=int(rkllama.config.get("model", "max_minutes_loaded_in_memory")))
@@ -1495,13 +1542,16 @@ class WorkerModelInfo:
         self.base_domain_id = [base_domain_id]
         self.last_call = datetime.now()
         self.loaded_by = loaded_by or "unknown"
-        self.llama_cpp_port = (19990 + base_domain_id) if is_gguf_model(model_name) else None 
+        self.llama_cpp_port = (19990 + base_domain_id) if is_gguf_model(model_name) else None
+        if num_ctx is None:
+            num_ctx = rkllama.config.get("model", "default_num_ctx")
+        self.num_ctx = int(float(num_ctx))
                         
       
 # Class to manage the information for running RKLLM models
 class Worker:
-    def __init__(self, model_name, base_domain_id, loaded_by=None):
-        self.worker_model_info = WorkerModelInfo(model_name=model_name, base_domain_id=base_domain_id, loaded_by=loaded_by)
+    def __init__(self, model_name, base_domain_id, loaded_by=None, num_ctx=None):
+        self.worker_model_info = WorkerModelInfo(model_name=model_name, base_domain_id=base_domain_id, loaded_by=loaded_by, num_ctx=num_ctx)
         self.process = None
         self.task_queue = Queue()
         self.abort_flag = Value('b', False)
@@ -1530,7 +1580,7 @@ class Worker:
                         self.worker_model_info.base_domain_id = domains_assigned
                         # Create the process
                         logger.debug(f"Trying to create the process for the worker for model {self.worker_model_info.model} with IOMMU domains {domains_assigned}")
-                        self.process = run_llama_cpp_model_server(self.worker_model_info.model, model_dir,model_path,self.worker_model_info.llama_cpp_port,domains_assigned)
+                        self.process = run_llama_cpp_model_server(self.worker_model_info.model, model_dir, model_path, self.worker_model_info.llama_cpp_port, domains_assigned, options=options)
                         # CHeck if load fail because need more base domains
                         if isinstance(self.process, int) and self.process == -1:
                             # More base domains needed

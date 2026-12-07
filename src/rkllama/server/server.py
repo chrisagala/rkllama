@@ -1,5 +1,5 @@
 # Import libs
-import sys, os, subprocess, resource, argparse, shutil, time, requests, json, datetime, logging, threading
+import sys, os, subprocess, resource, argparse, shutil, time, requests, json, datetime, logging, threading, psutil
 import re
 from dotenv import load_dotenv
 from huggingface_hub import hf_hub_url, HfFileSystem
@@ -156,9 +156,8 @@ def load_model(model_name, huggingface_path=None, system="", From=None, request_
         # Construct the GGUF  model path
         model_path = get_gguf_model_path(model_name)
 
-    # Get model parameters if not provided
-    if not request_options:
-        request_options = get_model_full_options(model_name, rkllama.config.get_path("models"), request_options)
+    # Merge model parameters from Modelfile with any request overrides
+    request_options = get_model_full_options(model_name, rkllama.config.get_path("models"), request_options)
 
     # Model loaded into memory
     model_loaded = variables.worker_manager_rkllm.add_worker(model_name, model_path, model_dir, options=request_options, loaded_by=loaded_by)
@@ -233,7 +232,15 @@ def rm_model():
         if DEBUG_MODE:
             logger.debug(f"Unloading model '{model_name}' before deletion")
         unload_model(model_name)
-    
+
+    # Cancel any active download for this model before deleting
+    with variables.downloads_lock:
+        cancel_entry = variables.download_cancel_events.get(model_name)
+        if cancel_entry:
+            cancel_entry["action"] = "cancel"
+            cancel_entry["event"].set()
+        variables.active_downloads.pop(model_name, None)
+
     try:
         if DEBUG_MODE:
             logger.debug(f"Deleting model directory: {model_path}")
@@ -246,54 +253,517 @@ def rm_model():
 
     # os.remove(model_path)
 
-def download_thread_func(repo, file, model_name, local_filename, total_size):
-    try:
-        url = hf_hub_url(repo_id=repo, filename=file)
-        with requests.get(url, stream=True) as r, open(local_filename, "wb") as f:
-            downloaded_size = 0
-            chunk_size = 8192  # 8KB
 
-            for chunk in r.iter_content(chunk_size=chunk_size):
-                if chunk:
-                    f.write(chunk)
-                    downloaded_size += len(chunk)
-                    progress = int((downloaded_size / total_size) * 100)
-                    
-                    # Update status
-                    variables.active_downloads[model_name] = {
-                        "status": "downloading",
-                        "progress": progress,
-                        "downloaded_bytes": downloaded_size,
-                        "total_bytes": total_size,
-                        "error": None
-                    }
-            
-            # Download completed successfully
+def _part_paths(local_filename):
+    return f"{local_filename}.part", f"{local_filename}.part.json"
+
+
+def _remove_file_quietly(path):
+    if path and os.path.exists(path):
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+
+
+def _read_part_metadata(meta_filename):
+    if not os.path.exists(meta_filename):
+        return None
+    try:
+        with open(meta_filename, "r", encoding="utf-8") as f:
+            data = json.load(f)
+            return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def _write_part_metadata(meta_filename, metadata):
+    tmp_path = f"{meta_filename}.tmp"
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(metadata, f)
+        os.replace(tmp_path, meta_filename)
+    except Exception as e:
+        logger.debug(f"Could not write download metadata {meta_filename}: {e}")
+        _remove_file_quietly(tmp_path)
+
+
+def _parse_content_range(header_value):
+    """Parse HTTP Content-Range header like 'bytes 100-199/200' -> (start, end, total|None)."""
+    if not header_value:
+        return None
+    match = re.match(r"^bytes\s+(\d+)-(\d+)/(\d+|\*)$", header_value.strip(), re.IGNORECASE)
+    if not match:
+        return None
+    start = int(match.group(1))
+    end = int(match.group(2))
+    total = None if match.group(3) == "*" else int(match.group(3))
+    return start, end, total
+
+
+def _cleanup_empty_model_dir(model_dir):
+    """Remove model_dir if it contains no completed model weights or other partial downloads."""
+    if not os.path.isdir(model_dir):
+        return
+    try:
+        entries = os.listdir(model_dir)
+        has_model_assets = any(
+            name.endswith((".rkllm", ".gguf", ".rknn", ".part", ".part.json"))
+            for name in entries
+        )
+        if not has_model_assets:
+            shutil.rmtree(model_dir, ignore_errors=True)
+    except OSError:
+        pass
+
+
+def _get_valid_partial_size(part_filename, meta_filename, repo, file, total_size, blob_id=None):
+    """Return valid resumable byte offset on disk, cleaning up stale/corrupt .part files."""
+    if not os.path.exists(part_filename):
+        return 0, None
+
+    try:
+        part_size = os.path.getsize(part_filename)
+    except OSError:
+        return 0, None
+
+    meta = _read_part_metadata(meta_filename)
+    is_stale = False
+
+    if part_size < 0 or (total_size > 0 and part_size > total_size):
+        is_stale = True
+    elif meta is not None:
+        if meta.get("repo") not in (None, repo):
+            is_stale = True
+        elif meta.get("file") not in (None, file):
+            is_stale = True
+        elif total_size > 0 and meta.get("total_bytes") not in (None, total_size):
+            is_stale = True
+        elif blob_id and meta.get("blob_id") and meta.get("blob_id") != blob_id:
+            is_stale = True
+
+    if is_stale:
+        logger.info(f"Discarding stale partial download at {part_filename}")
+        _remove_file_quietly(part_filename)
+        _remove_file_quietly(meta_filename)
+        return 0, None
+
+    return part_size, meta
+
+
+def _discover_resumable_downloads():
+    """Scan models directory for unfinished .part.json downloads (e.g. after server restart)."""
+    models_dir = rkllama.config.get_path("models")
+    if not os.path.isdir(models_dir):
+        return
+
+    try:
+        subdirs = os.listdir(models_dir)
+    except OSError:
+        return
+
+    for entry in subdirs:
+        subdir_path = os.path.join(models_dir, entry)
+        if not os.path.isdir(subdir_path):
+            continue
+
+        try:
+            files = os.listdir(subdir_path)
+        except OSError:
+            continue
+
+        for fname in files:
+            if not fname.endswith(".part.json"):
+                continue
+
+            meta_path = os.path.join(subdir_path, fname)
+            part_path = meta_path[:-5]  # strip '.json' -> '...part'
+            meta = _read_part_metadata(meta_path)
+            if not meta:
+                continue
+
+            model_name = meta.get("model_name") or entry
+            repo = meta.get("repo")
+            remote_file = meta.get("file")
+            total_bytes = int(meta.get("total_bytes") or 0)
+
+            with variables.downloads_lock:
+                existing = variables.active_downloads.get(model_name)
+                if existing and existing.get("status") == "downloading":
+                    continue
+
+                if not os.path.exists(part_path):
+                    if not existing:
+                        _remove_file_quietly(meta_path)
+                    continue
+
+                try:
+                    part_size = os.path.getsize(part_path)
+                except OSError:
+                    continue
+
+                if existing:
+                    continue
+
+                saved_status = meta.get("status", "paused")
+                error_msg = meta.get("error")
+                if saved_status == "downloading":
+                    saved_status = "paused"
+                    error_msg = "Download interrupted (server restarted)"
+
+                progress = int((part_size / total_bytes) * 100) if total_bytes > 0 else 0
+                variables.active_downloads[model_name] = {
+                    "status": saved_status,
+                    "progress": min(100, progress),
+                    "downloaded_bytes": part_size,
+                    "total_bytes": total_bytes,
+                    "resumed_from_bytes": part_size,
+                    "resumable": bool(repo and remote_file),
+                    "repo": repo,
+                    "file": remote_file,
+                    "error": error_msg,
+                }
+
+
+def download_thread_func(repo, file, model_name, local_filename, total_size, blob_id=None, cancel_entry=None):
+    part_filename, meta_filename = _part_paths(local_filename)
+    model_dir = os.path.dirname(local_filename)
+
+    if cancel_entry is None:
+        cancel_entry = {"event": threading.Event(), "action": None}
+        with variables.downloads_lock:
+            variables.download_cancel_events[model_name] = cancel_entry
+
+    def build_meta(status, etag=None, error=None):
+        return {
+            "repo": repo,
+            "file": file,
+            "model_name": model_name,
+            "local_file": os.path.basename(local_filename),
+            "total_bytes": total_size,
+            "blob_id": blob_id,
+            "etag": etag,
+            "status": status,
+            "error": error,
+        }
+
+    saved_etag = None
+    resumed_from = 0
+
+    try:
+        existing_size, existing_meta = _get_valid_partial_size(
+            part_filename, meta_filename, repo, file, total_size, blob_id=blob_id
+        )
+        saved_etag = existing_meta.get("etag") if existing_meta else None
+
+        # If partial file already has all bytes, finalize immediately
+        if total_size > 0 and existing_size == total_size:
+            os.replace(part_filename, local_filename)
+            _remove_file_quietly(meta_filename)
             variables.active_downloads[model_name] = {
                 "status": "completed",
                 "progress": 100,
                 "downloaded_bytes": total_size,
                 "total_bytes": total_size,
-                "error": None
+                "resumed_from_bytes": existing_size,
+                "resumable": False,
+                "repo": repo,
+                "file": file,
+                "error": None,
             }
-            logger.info(f"Model {model_name} downloaded successfully.")
+            logger.info(f"Model {model_name} finalized from existing partial file.")
+            return
+
+        url = hf_hub_url(repo_id=repo, filename=file)
+        chunk_size = 65536  # 64KB
+
+        for attempt in range(2):
+            headers = {}
+            if existing_size > 0:
+                headers["Range"] = f"bytes={existing_size}-"
+
+            with requests.get(url, headers=headers, stream=True, timeout=(15, 60)) as r:
+                # Handle Range Not Satisfiable (416) by restarting cleanly from byte 0
+                if existing_size > 0 and r.status_code == 416 and attempt == 0:
+                    logger.warning(
+                        f"Range request returned 416 for {model_name} at offset {existing_size}; restarting from byte 0."
+                    )
+                    _remove_file_quietly(part_filename)
+                    _remove_file_quietly(meta_filename)
+                    existing_size = 0
+                    saved_etag = None
+                    continue
+
+                r.raise_for_status()
+
+                resp_etag = r.headers.get("ETag") or r.headers.get("X-Linked-ETag")
+
+                if existing_size > 0 and r.status_code == 206:
+                    content_range = _parse_content_range(r.headers.get("Content-Range"))
+                    range_mismatch = (
+                        content_range is not None
+                        and (
+                            content_range[0] != existing_size
+                            or (content_range[2] is not None and content_range[2] != total_size)
+                        )
+                    )
+                    etag_mismatch = bool(saved_etag and resp_etag and saved_etag != resp_etag)
+
+                    if (range_mismatch or etag_mismatch) and attempt == 0:
+                        logger.warning(
+                            f"Remote file changed or Content-Range mismatch for {model_name}; restarting from byte 0."
+                        )
+                        _remove_file_quietly(part_filename)
+                        _remove_file_quietly(meta_filename)
+                        existing_size = 0
+                        saved_etag = None
+                        continue
+
+                    file_mode = "ab"
+                    downloaded_size = existing_size
+                    resumed_from = existing_size
+                    logger.info(
+                        f"Resuming download of {model_name} from byte {existing_size} / {total_size}"
+                    )
+                else:
+                    if existing_size > 0:
+                        logger.info(
+                            f"Server did not honor Range request (HTTP {r.status_code}) for {model_name}; restarting from byte 0."
+                        )
+                    file_mode = "wb"
+                    downloaded_size = 0
+                    resumed_from = 0
+
+                active_etag = resp_etag or saved_etag
+                saved_etag = active_etag
+                _write_part_metadata(meta_filename, build_meta("downloading", etag=active_etag))
+
+                initial_progress = min(100, int((downloaded_size / total_size) * 100)) if total_size > 0 else 0
+                variables.active_downloads[model_name] = {
+                    "status": "downloading",
+                    "progress": initial_progress,
+                    "downloaded_bytes": downloaded_size,
+                    "total_bytes": total_size,
+                    "resumed_from_bytes": resumed_from,
+                    "resumable": False,
+                    "repo": repo,
+                    "file": file,
+                    "error": None,
+                }
+
+                stopped_early = False
+                with open(part_filename, file_mode) as f:
+                    for chunk in r.iter_content(chunk_size=chunk_size):
+                        if cancel_entry["event"].is_set():
+                            stopped_early = True
+                            break
+                        if chunk:
+                            f.write(chunk)
+                            downloaded_size += len(chunk)
+                            progress = min(100, int((downloaded_size / total_size) * 100)) if total_size > 0 else 0
+                            variables.active_downloads[model_name] = {
+                                "status": "downloading",
+                                "progress": progress,
+                                "downloaded_bytes": downloaded_size,
+                                "total_bytes": total_size,
+                                "resumed_from_bytes": resumed_from,
+                                "resumable": False,
+                                "repo": repo,
+                                "file": file,
+                                "error": None,
+                            }
+
+                if stopped_early or cancel_entry["event"].is_set():
+                    action = cancel_entry.get("action") or "pause"
+                    if action == "cancel":
+                        _remove_file_quietly(part_filename)
+                        _remove_file_quietly(meta_filename)
+                        _cleanup_empty_model_dir(model_dir)
+                        with variables.downloads_lock:
+                            variables.active_downloads.pop(model_name, None)
+                        logger.info(f"Download cancelled for model {model_name}.")
+                        return
+
+                    disk_size = os.path.getsize(part_filename) if os.path.exists(part_filename) else downloaded_size
+                    progress = min(100, int((disk_size / total_size) * 100)) if total_size > 0 else 0
+                    _write_part_metadata(meta_filename, build_meta("paused", etag=active_etag))
+                    variables.active_downloads[model_name] = {
+                        "status": "paused",
+                        "progress": progress,
+                        "downloaded_bytes": disk_size,
+                        "total_bytes": total_size,
+                        "resumed_from_bytes": disk_size,
+                        "resumable": True,
+                        "repo": repo,
+                        "file": file,
+                        "error": None,
+                    }
+                    logger.info(
+                        f"Download paused for model {model_name} at {disk_size} / {total_size} bytes ({progress}%)."
+                    )
+                    return
+
+                # Verify full payload was written before promoting .part -> final file
+                disk_size = os.path.getsize(part_filename) if os.path.exists(part_filename) else 0
+                if total_size > 0 and disk_size != total_size:
+                    raise IOError(
+                        f"Incomplete download: received {disk_size} of {total_size} bytes"
+                    )
+
+                os.replace(part_filename, local_filename)
+                _remove_file_quietly(meta_filename)
+
+                variables.active_downloads[model_name] = {
+                    "status": "completed",
+                    "progress": 100,
+                    "downloaded_bytes": total_size,
+                    "total_bytes": total_size,
+                    "resumed_from_bytes": resumed_from,
+                    "resumable": False,
+                    "repo": repo,
+                    "file": file,
+                    "error": None,
+                }
+                logger.info(f"Model {model_name} downloaded successfully.")
+                return
 
     except Exception as download_error:
-        # Remove the file if an error occurs during download
-        if os.path.exists(local_filename):
-            try:
-                os.remove(local_filename)
-            except Exception:
-                pass
-        
+        # Preserve .part file on error so the download can be resumed later
+        if cancel_entry["event"].is_set() and cancel_entry.get("action") == "cancel":
+            _remove_file_quietly(part_filename)
+            _remove_file_quietly(meta_filename)
+            _cleanup_empty_model_dir(model_dir)
+            with variables.downloads_lock:
+                variables.active_downloads.pop(model_name, None)
+            logger.info(f"Download cancelled for model {model_name}.")
+            return
+
+        disk_size = os.path.getsize(part_filename) if os.path.exists(part_filename) else 0
+        progress = min(100, int((disk_size / total_size) * 100)) if total_size > 0 else 0
+        _write_part_metadata(
+            meta_filename,
+            build_meta("failed", etag=saved_etag, error=str(download_error)),
+        )
         variables.active_downloads[model_name] = {
             "status": "failed",
-            "progress": 0,
-            "downloaded_bytes": 0,
+            "progress": progress,
+            "downloaded_bytes": disk_size,
             "total_bytes": total_size,
-            "error": str(download_error)
+            "resumed_from_bytes": disk_size,
+            "resumable": True,
+            "repo": repo,
+            "file": file,
+            "error": str(download_error),
         }
-        logger.error(f"Error downloading model {model_name}: {str(download_error)}")
+        logger.error(
+            f"Error downloading model {model_name} (saved {disk_size}/{total_size} bytes for resume): {str(download_error)}"
+        )
+    finally:
+        with variables.downloads_lock:
+            if variables.download_cancel_events.get(model_name) is cancel_entry:
+                variables.download_cancel_events.pop(model_name, None)
+
+
+def _start_or_resume_download(repo, file, model_name):
+    """Prepare directories/metadata and start (or resume) a background model download.
+
+    Returns a tuple: (state, message_or_error, status_dict)
+    where state is one of: 'started', 'resumed', 'already_downloading', 'already_completed', 'error'.
+    """
+    local_basename = os.path.basename(file)
+    model_dir = os.path.join(rkllama.config.get_path("models"), model_name)
+    local_filename = os.path.join(model_dir, local_basename)
+    part_filename, meta_filename = _part_paths(local_filename)
+
+    with variables.downloads_lock:
+        existing = variables.active_downloads.get(model_name)
+        if existing and existing.get("status") == "downloading":
+            return (
+                "already_downloading",
+                f"Downloading {file} ({existing['total_bytes'] / (1024**2):.2f} MB) is already running in background...",
+                existing,
+            )
+
+    # Fetch remote file metadata from Hugging Face
+    fs = HfFileSystem()
+    file_info = fs.info(repo + "/" + file)
+    total_size = int(file_info.get("size") or 0)
+    if total_size <= 0:
+        return ("error", "Error: Unable to retrieve file size.", None)
+
+    blob_id = file_info.get("blob_id")
+    if not blob_id and isinstance(file_info.get("lfs"), dict):
+        blob_id = file_info["lfs"].get("oid")
+
+    os.makedirs(model_dir, exist_ok=True)
+    create_modelfile(huggingface_path=repo, From=local_basename, model_name=model_name)
+
+    # Check if the complete file is already present on disk
+    if os.path.exists(local_filename) and os.path.getsize(local_filename) == total_size:
+        _remove_file_quietly(part_filename)
+        _remove_file_quietly(meta_filename)
+        completed_info = {
+            "status": "completed",
+            "progress": 100,
+            "downloaded_bytes": total_size,
+            "total_bytes": total_size,
+            "resumed_from_bytes": 0,
+            "resumable": False,
+            "repo": repo,
+            "file": file,
+            "error": None,
+        }
+        with variables.downloads_lock:
+            variables.active_downloads[model_name] = completed_info
+        return ("already_completed", f"Model {local_basename} is already downloaded.", completed_info)
+
+    existing_size, _ = _get_valid_partial_size(
+        part_filename, meta_filename, repo, file, total_size, blob_id=blob_id
+    )
+    initial_progress = min(100, int((existing_size / total_size) * 100))
+
+    with variables.downloads_lock:
+        # Double-check after remote lookup in case another request started concurrently
+        existing = variables.active_downloads.get(model_name)
+        if existing and existing.get("status") == "downloading":
+            return (
+                "already_downloading",
+                f"Downloading {file} ({existing['total_bytes'] / (1024**2):.2f} MB) is already running in background...",
+                existing,
+            )
+
+        cancel_entry = {"event": threading.Event(), "action": None}
+        variables.download_cancel_events[model_name] = cancel_entry
+
+        status_info = {
+            "status": "downloading",
+            "progress": initial_progress,
+            "downloaded_bytes": existing_size,
+            "total_bytes": total_size,
+            "resumed_from_bytes": existing_size,
+            "resumable": False,
+            "repo": repo,
+            "file": file,
+            "error": None,
+        }
+        variables.active_downloads[model_name] = status_info
+
+        t = threading.Thread(
+            target=download_thread_func,
+            args=(repo, file, model_name, local_filename, total_size, blob_id, cancel_entry),
+            daemon=True,
+        )
+        t.start()
+
+    if existing_size > 0:
+        msg = (
+            f"Resuming {file} from {existing_size / (1024**2):.2f} MB / "
+            f"{total_size / (1024**2):.2f} MB ({initial_progress}%)..."
+        )
+        return ("resumed", msg, status_info)
+
+    return ("started", f"Downloading {file} ({total_size / (1024**2):.2f} MB)...", status_info)
+
 
 # route to pull a model
 @app.route('/pull', methods=['POST'])
@@ -301,95 +771,48 @@ def pull_model():
     @stream_with_context
     def generate_progress():
         data = request.get_json(force=True)
-        if "model" not in data:
+        model_spec = data.get("model") or data.get("name")
+        if not model_spec:
             yield "Error: Model not specified.\n"
             return
 
-        splitted = data["model"].split('/')
+        splitted = model_spec.split('/')
         if len(splitted) < 3:
-            yield f"Error: Invalid path '{data['model']}'\n"
+            yield f"Error: Invalid path '{model_spec}'\n"
             return
 
         # Check if custom name provided:
-        model_name = splitted[len(splitted)-1] if "model_name" not in data else data["model_name"]
-        file = splitted[2]
+        file = '/'.join(splitted[2:])
+        model_name = data.get("model_name") or os.path.basename(file)
         repo = f"{splitted[0]}/{splitted[1]}"
 
         try:
-            # Check if already downloading / downloaded
-            if model_name in variables.active_downloads:
-                status_info = variables.active_downloads[model_name]
-                if status_info["status"] == "downloading":
-                    yield f"Downloading {file} ({status_info['total_bytes'] / (1024**2):.2f} MB) is already running in background...\n"
-                    # We can stream the remaining progress
-                    last_progress = -1
-                    while True:
-                        if model_name not in variables.active_downloads:
-                            break
-                        info = variables.active_downloads[model_name]
-                        if info["progress"] != last_progress:
-                            last_progress = info["progress"]
-                            yield f"{last_progress}%\n"
-                        if info["status"] in ("completed", "failed"):
-                            if info["status"] == "failed":
-                                yield f"Error during download: {info['error']}\n"
-                            break
-                        time.sleep(0.5)
-                    return
-                elif status_info["status"] == "completed":
-                    yield "100%\n"
-                    return
-
-            # Use Hugging Face HfFileSystem to get the file metadata
-            fs = HfFileSystem()
-            file_info = fs.info(repo + "/" + file)
-
-            total_size = file_info["size"]  # File size in bytes
-            if total_size == 0:
-                yield "Error: Unable to retrieve file size.\n"
+            state, message, _ = _start_or_resume_download(repo, file, model_name)
+            if state == "error":
+                yield f"{message}\n"
+                return
+            if state == "already_completed":
+                yield f"{message}\n"
+                yield "100%\n"
                 return
 
-            # Use config to get models path
-            model_dir = os.path.join(rkllama.config.get_path("models"), model_name)
-            os.makedirs(model_dir, exist_ok=True)
-
-            # Define a file to download
-            local_filename = os.path.join(model_dir, file)
-
-            # Create configuration file for model
-            create_modelfile(huggingface_path=repo, From=file, model_name=model_name)
-
-            yield f"Downloading {file} ({total_size / (1024**2):.2f} MB)...\n"
-
-            # Initialize status
-            variables.active_downloads[model_name] = {
-                "status": "downloading",
-                "progress": 0,
-                "downloaded_bytes": 0,
-                "total_bytes": total_size,
-                "error": None
-            }
-
-            # Start background thread
-            t = threading.Thread(
-                target=download_thread_func,
-                args=(repo, file, model_name, local_filename, total_size),
-                daemon=True
-            )
-            t.start()
+            yield f"{message}\n"
 
             # Stream progress to this client
             last_progress = -1
             while True:
-                if model_name not in variables.active_downloads:
+                info = variables.active_downloads.get(model_name)
+                if info is None:
+                    yield "Download cancelled.\n"
                     break
-                info = variables.active_downloads[model_name]
                 if info["progress"] != last_progress:
                     last_progress = info["progress"]
                     yield f"{last_progress}%\n"
-                if info["status"] in ("completed", "failed"):
+                if info["status"] in ("completed", "failed", "paused"):
                     if info["status"] == "failed":
                         yield f"Error during download: {info['error']}\n"
+                    elif info["status"] == "paused":
+                        yield f"Download paused at {info['progress']}%.\n"
                     break
                 time.sleep(0.5)
 
@@ -401,21 +824,97 @@ def pull_model():
     content_type = 'application/x-ndjson' if is_ollama_request else 'text/plain'
     return Response(generate_progress(), content_type=content_type)
 
+
 # routes to check pull progress
 @app.route('/pull/progress', methods=['GET'])
 @app.route('/api/pull/progress', methods=['GET'])
 def pull_progress():
+    _discover_resumable_downloads()
     model_name = request.args.get('model', request.args.get('model_name'))
-    
+
     if model_name:
-        # Check specific model
         if model_name in variables.active_downloads:
             return jsonify(variables.active_downloads[model_name]), 200
         else:
             return jsonify({"error": f"No download found for model '{model_name}'"}), 404
-            
-    # Return all downloads
+
     return jsonify(variables.active_downloads), 200
+
+
+@app.route('/pull/pause', methods=['POST'])
+@app.route('/api/pull/pause', methods=['POST'])
+def pull_pause():
+    data = request.get_json(force=True, silent=True) or {}
+    model_name = data.get('model') or data.get('model_name')
+    if not model_name:
+        return jsonify({"error": "Model not specified."}), 400
+
+    with variables.downloads_lock:
+        info = variables.active_downloads.get(model_name)
+        cancel_entry = variables.download_cancel_events.get(model_name)
+        if not info or info.get("status") != "downloading" or not cancel_entry:
+            return jsonify({"error": f"No active download for model '{model_name}'"}), 404
+
+        cancel_entry["action"] = "pause"
+        cancel_entry["event"].set()
+
+    return jsonify({"status": "pausing", "model": model_name}), 200
+
+
+@app.route('/pull/resume', methods=['POST'])
+@app.route('/api/pull/resume', methods=['POST'])
+def pull_resume():
+    _discover_resumable_downloads()
+    data = request.get_json(force=True, silent=True) or {}
+    model_name = data.get('model') or data.get('model_name')
+    if not model_name:
+        return jsonify({"error": "Model not specified."}), 400
+
+    info = variables.active_downloads.get(model_name)
+    repo = data.get("repo") or (info.get("repo") if info else None)
+    file = data.get("file") or (info.get("file") if info else None)
+
+    if not repo or not file:
+        return jsonify({"error": f"No resumable download found for model '{model_name}'"}), 404
+
+    try:
+        state, message, status_info = _start_or_resume_download(repo, file, model_name)
+        if state == "error":
+            return jsonify({"error": message}), 500
+        return jsonify({"state": state, "message": message, "download": status_info}), 200
+    except Exception as e:
+        logger.error(f"Error resuming download for {model_name}: {e}")
+        return jsonify({"error": str(e)}), 500
+
+
+@app.route('/pull/cancel', methods=['POST', 'DELETE'])
+@app.route('/api/pull/cancel', methods=['POST', 'DELETE'])
+def pull_cancel():
+    _discover_resumable_downloads()
+    data = request.get_json(force=True, silent=True) or {}
+    model_name = data.get('model') or data.get('model_name')
+    if not model_name:
+        return jsonify({"error": "Model not specified."}), 400
+
+    with variables.downloads_lock:
+        cancel_entry = variables.download_cancel_events.get(model_name)
+        info = variables.active_downloads.get(model_name)
+        if cancel_entry and info and info.get("status") == "downloading":
+            cancel_entry["action"] = "cancel"
+            cancel_entry["event"].set()
+            return jsonify({"status": "cancelling", "model": model_name}), 200
+
+        variables.active_downloads.pop(model_name, None)
+
+    # Delete any partial files left on disk for paused/failed downloads
+    model_dir = os.path.join(rkllama.config.get_path("models"), model_name)
+    if os.path.isdir(model_dir):
+        for fname in os.listdir(model_dir):
+            if fname.endswith(".part") or fname.endswith(".part.json"):
+                _remove_file_quietly(os.path.join(model_dir, fname))
+        _cleanup_empty_model_dir(model_dir)
+
+    return jsonify({"status": "cancelled", "model": model_name}), 200
 
 
 # Route for loading a model into the NPU
@@ -426,21 +925,52 @@ def load_model_route():
     model_name = data.get('model_name', None)
     if model_name is None:
         return jsonify({"error": "Please enter the name of the model to be loaded."}), 400
-    
-    # Check if a model is currently loaded
-    if variables.worker_manager_rkllm.exists_model_loaded(model_name):    
-        return jsonify({"error": "A model is already loaded. Nothing to do."}), 200
+
+    request_options = dict(data.get("options") or {})
+    if "num_ctx" in data and data["num_ctx"] is not None:
+        request_options["num_ctx"] = data["num_ctx"]
+    force_reload = bool(data.get("force_reload", False))
+
+    requested_num_ctx = None
+    if "num_ctx" in request_options and str(request_options["num_ctx"]).strip():
+        try:
+            requested_num_ctx = int(float(request_options["num_ctx"]))
+        except (ValueError, TypeError):
+            return jsonify({"error": f"Invalid num_ctx value: {request_options['num_ctx']}"}), 400
+
+    # Check if model is currently loaded
+    if variables.worker_manager_rkllm.exists_model_loaded(model_name):
+        worker = variables.worker_manager_rkllm.workers.get(model_name)
+        loaded_ctx = getattr(getattr(worker, "worker_model_info", None), "num_ctx", None)
+        needs_reload = force_reload or (requested_num_ctx is not None and loaded_ctx is not None and requested_num_ctx != loaded_ctx)
+        if not needs_reload:
+            return jsonify({
+                "error": "A model is already loaded. Nothing to do.",
+                "context_length": loaded_ctx,
+            }), 200
+        logger.info(f"Reloading model '{model_name}' (loaded_ctx={loaded_ctx}, requested_ctx={requested_num_ctx}, force={force_reload})")
+        unload_model(model_name)
 
     # Check if other params like "from" or "huggingface_path" for create modelfile
     if "from" in data or "huggingface_path" in data:
-        _, error = load_model(model_name, From=data["from"], huggingface_path=data["huggingface_path"])
+        _, error = load_model(
+            model_name,
+            From=data.get("from"),
+            huggingface_path=data.get("huggingface_path"),
+            request_options=request_options or None,
+        )
     else:
-        _, error = load_model(model_name)
+        _, error = load_model(model_name, request_options=request_options or None)
 
     if error:
         return jsonify({"error": error}), 400
 
-    return jsonify({"message": f"Model {model_name} loaded successfully."}), 200
+    worker = variables.worker_manager_rkllm.workers.get(model_name)
+    loaded_ctx = getattr(getattr(worker, "worker_model_info", None), "num_ctx", None)
+    return jsonify({
+        "message": f"Model {model_name} loaded successfully.",
+        "context_length": loaded_ctx,
+    }), 200
 
 # Route to unload a model from the NPU
 @app.route('/unload_model', methods=['POST'])
@@ -458,11 +988,31 @@ def unload_model_route():
     return jsonify({"message": f"Model {model_name} successfully unloaded!"}), 200
 
 
-# Route to unload a model from the NPU
+# Route to unload all models from the NPU
 @app.route('/unload_models', methods=['POST'])
 def unload_models_route():
-    variables.worker_manager_rkllm.stop_all
+    variables.worker_manager_rkllm.stop_all()
     return jsonify({"message": "Models successfully unloaded!"}), 200
+
+
+@app.route('/api/abort', methods=['POST'])
+def abort_inference_route():
+    data = request.get_json(silent=True) or {}
+    model_name = data.get('model') or data.get('model_name')
+    workers = variables.worker_manager_rkllm.workers
+
+    if model_name:
+        worker = workers.get(model_name)
+        if worker is None:
+            return jsonify({"aborted": False, "message": f"Model '{model_name}' is not currently loaded."}), 404
+        worker.abort_flag.value = True
+        return jsonify({"aborted": True, "model": model_name}), 200
+
+    aborted_models = []
+    for name, worker in list(workers.items()):
+        worker.abort_flag.value = True
+        aborted_models.append(name)
+    return jsonify({"aborted": True, "models": aborted_models}), 200
 
 # Route to retrieve the current models
 @app.route('/current_models', methods=['GET'])
@@ -522,7 +1072,8 @@ def get_current_models():
                     "loaded_at": worker_model_info.loaded_at.strftime('%Y-%m-%d %H:%M:%S.%f'),
                     "base_domain_id": worker_model_info.base_domain_id,
                     "last_call": worker_model_info.last_call.strftime('%Y-%m-%d %H:%M:%S.%f'),
-                    "loaded_by": getattr(worker_model_info, 'loaded_by', 'unknown')
+                    "loaded_by": getattr(worker_model_info, 'loaded_by', 'unknown'),
+                    "context_length": getattr(worker_model_info, 'num_ctx', None)
                     }
         models_running.append(model_info)
 
@@ -1110,6 +1661,13 @@ def delete_model_ollama():
         if DEBUG_MODE:
             logger.debug(f"Unloading model '{model_name}' before deletion")
         unload_model(model_name)
+
+    with variables.downloads_lock:
+        cancel_entry = variables.download_cancel_events.get(model_name)
+        if cancel_entry:
+            cancel_entry["action"] = "cancel"
+            cancel_entry["event"].set()
+        variables.active_downloads.pop(model_name, None)
     
     try:
         if DEBUG_MODE:
@@ -1170,14 +1728,31 @@ def generate_ollama():
             model_thinking_enabled = get_property_modelfile(model_name, 'ENABLE_THINKING', rkllama.config.get_path("models"))
             enable_thinking = strtobool(model_thinking_enabled) if bool(model_thinking_enabled) else False # Disabled by default
 
-        # Get all model options
+        # Get all model options (preserve raw request options to detect explicit num_ctx)
+        raw_request_options = dict(options) if isinstance(options, dict) else {}
         options = get_model_full_options(model_name, rkllama.config.get_path("models"), options) 
 
-        # Load model if needed
+        # Load model if needed (or reload only when auto_reload_on_ctx_change is enabled)
         if not variables.worker_manager_rkllm.exists_model_loaded(model_name):    
             _, error = load_model(model_name, request_options=options)
             if error:
                 return jsonify({"error": f"Failed to load model '{model_name}': {error}"}), 500
+        elif "num_ctx" in raw_request_options and strtobool(str(rkllama.config.get("model", "auto_reload_on_ctx_change", False))):
+            worker = variables.worker_manager_rkllm.workers.get(model_name)
+            loaded_ctx = getattr(getattr(worker, "worker_model_info", None), "num_ctx", None)
+            try:
+                req_ctx = int(float(raw_request_options["num_ctx"]))
+            except (ValueError, TypeError):
+                req_ctx = None
+            if req_ctx and loaded_ctx and req_ctx != loaded_ctx:
+                logger.info(f"Auto-reloading model '{model_name}' for requested num_ctx={req_ctx} (was {loaded_ctx})")
+                unload_model(model_name)
+                _, error = load_model(model_name, request_options=options)
+                if error:
+                    return jsonify({"error": f"Failed to reload model '{model_name}': {error}"}), 500
+
+        worker = variables.worker_manager_rkllm.workers.get(model_name)
+        loaded_ctx = getattr(getattr(worker, "worker_model_info", None), "num_ctx", None)
         
         # DIRECTLY use the GenerateEndpointHandler instead of the process_ollama_generate_request wrapper
         from rkllama.api.server_utils import GenerateEndpointHandler
@@ -1190,7 +1765,8 @@ def generate_ollama():
             options=options,
             enable_thinking=enable_thinking,
             is_openai_request=is_openai_request,
-            images=images
+            images=images,
+            max_context_len=loaded_ctx
         )
     except Exception as e:
         if DEBUG_MODE:
@@ -1239,7 +1815,8 @@ def chat_ollama():
             model_thinking_enabled = get_property_modelfile(model_name, 'ENABLE_THINKING', rkllama.config.get_path("models"))
             enable_thinking = strtobool(model_thinking_enabled) if bool(model_thinking_enabled) else False # Disabled by default
 
-        # Get all model options
+        # Get all model options (preserve raw request options to detect explicit num_ctx)
+        raw_request_options = dict(options) if isinstance(options, dict) else {}
         options = get_model_full_options(model_name, rkllama.config.get_path("models"), options) 
 
         # Check if we're starting a new conversation
@@ -1279,7 +1856,7 @@ def chat_ollama():
             if DEBUG_MODE:
                 logger.debug(f"Using system message: {system}")
         
-        # Load model if needed
+        # Load model if needed (or reload only when auto_reload_on_ctx_change is enabled)
         if not variables.worker_manager_rkllm.exists_model_loaded(model_name):    
             
             if DEBUG_MODE:
@@ -1291,6 +1868,22 @@ def chat_ollama():
                 return jsonify({"error": f"Failed to load model '{model_name}': {error}"}), 500
             if DEBUG_MODE:
                 logger.debug(f"Model {model_name} loaded successfully")
+        elif "num_ctx" in raw_request_options and strtobool(str(rkllama.config.get("model", "auto_reload_on_ctx_change", False))):
+            worker = variables.worker_manager_rkllm.workers.get(model_name)
+            loaded_ctx = getattr(getattr(worker, "worker_model_info", None), "num_ctx", None)
+            try:
+                req_ctx = int(float(raw_request_options["num_ctx"]))
+            except (ValueError, TypeError):
+                req_ctx = None
+            if req_ctx and loaded_ctx and req_ctx != loaded_ctx:
+                logger.info(f"Auto-reloading model '{model_name}' for requested num_ctx={req_ctx} (was {loaded_ctx})")
+                unload_model(model_name)
+                _, error = load_model(model_name, request_options=options)
+                if error:
+                    return jsonify({"error": f"Failed to reload model '{model_name}': {error}"}), 500
+
+        worker = variables.worker_manager_rkllm.workers.get(model_name)
+        loaded_ctx = getattr(getattr(worker, "worker_model_info", None), "num_ctx", None)
                 
         # Process the request
         from rkllama.api.server_utils import ChatEndpointHandler
@@ -1304,7 +1897,8 @@ def chat_ollama():
               tools=tools,
               enable_thinking=enable_thinking,
               is_openai_request=is_openai_request,
-              images=images)
+              images=images,
+              max_context_len=loaded_ctx)
 
     except Exception as e:
         logger.exception("Error in chat_ollama")
@@ -1659,6 +2253,8 @@ def forward_request_to_llama_cpp_worker(is_openai_request,request):
             variables.worker_manager_rkllm.stop_worker(model_name)
             return jsonify({"unload": True, "model" : model_name}), 200
  
+    raw_options = data.get("options") if isinstance(data.get("options"), dict) else {}
+
     # Llama.cpp require OpenAI format. CHeck if original request came from Ollama format to transformt it
     if not is_openai_request:
         if DEBUG_MODE:
@@ -1673,9 +2269,9 @@ def forward_request_to_llama_cpp_worker(is_openai_request,request):
         else:       
             final_request_path =  "/v1/chat/completions"
 
-    # Load model if needed
+    # Load model if needed (passing request options so --ctx-size uses requested num_ctx)
     if not variables.worker_manager_rkllm.exists_model_loaded(model_name):    
-        _, error = load_model(model_name)
+        _, error = load_model(model_name, request_options=raw_options or None)
         if error:
             return jsonify({"error": f"Failed to load model '{model_name}': {error}"}), 500
             
@@ -1823,10 +2419,39 @@ def get_npu_freq():
         logger.warning(f"Failed to read NPU frequency: {str(e)}")
     return None
 
+def get_npu_temp():
+    """Read NPU (or fallback SoC) temperature in Celsius from thermal sysfs."""
+    fallback_temp = None
+    thermal_root = "/sys/class/thermal"
+    if not os.path.isdir(thermal_root):
+        return None
+    try:
+        for entry in sorted(os.listdir(thermal_root)):
+            if not entry.startswith("thermal_zone"):
+                continue
+            zone_dir = os.path.join(thermal_root, entry)
+            type_path = os.path.join(zone_dir, "type")
+            temp_path = os.path.join(zone_dir, "temp")
+            if not (os.path.exists(type_path) and os.path.exists(temp_path)):
+                continue
+            with open(type_path, "r") as tf:
+                zone_type = tf.read().strip().lower()
+            with open(temp_path, "r") as vf:
+                millideg = int(vf.read().strip())
+            temp_c = round(millideg / 1000.0, 1)
+            if "npu" in zone_type:
+                return temp_c
+            if "soc" in zone_type and fallback_temp is None:
+                fallback_temp = temp_c
+    except Exception as e:
+        logger.warning(f"Failed to read thermal zone: {str(e)}")
+    return fallback_temp
+
 @app.route('/api/npu/status', methods=['GET'])
 def npu_status():
     load = get_npu_load()
     freq = get_npu_freq()
+    temp_c = get_npu_temp()
     governor = "unknown"
     try:
         if os.path.exists("/sys/class/devfreq/fdab0000.npu/governor"):
@@ -1835,11 +2460,27 @@ def npu_status():
     except Exception:
         pass
 
+    ram_stats = None
+    try:
+        mem = psutil.virtual_memory()
+        ram_stats = {
+            "total": mem.total,
+            "used": mem.used,
+            "percent": mem.percent
+        }
+    except Exception as e:
+        logger.warning(f"Failed to read RAM usage: {str(e)}")
+
+    platform = rkllama.config.get("platform", "processor", "unknown") or "unknown"
+
     return jsonify({
         "supported": load is not None,
         "load": load or {"core0": 0, "core1": 0, "core2": 0},
         "frequency_hz": freq or 0,
-        "governor": governor
+        "governor": governor,
+        "temperature_c": temp_c,
+        "platform": str(platform).upper(),
+        "ram": ram_stats
     }), 200
 
 

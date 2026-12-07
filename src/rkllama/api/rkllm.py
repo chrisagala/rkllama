@@ -28,7 +28,8 @@ class RKLLM(object):
         # Configure RKLLM parameters
         self.rkllm_param = RKLLMParam()
         self.rkllm_param.model_path = bytes(model_path, 'utf-8')
-        self.rkllm_param.max_context_len =  int(float((options.get("num_ctx", rkllama.config.get("model", "default_num_ctx")))))
+        self.max_context_len = int(float((options.get("num_ctx", rkllama.config.get("model", "default_num_ctx")))))
+        self.rkllm_param.max_context_len = self.max_context_len
         self.rkllm_param.max_new_tokens = int(options.get("max_new_tokens", rkllama.config.get("model", "default_max_new_tokens")))
         self.rkllm_param.top_k = float(options.get("top_k", rkllama.config.get("model", "default_top_k")))
         self.rkllm_param.top_p = float(options.get("top_p", rkllama.config.get("model", "default_top_p")))
@@ -97,6 +98,11 @@ class RKLLM(object):
         self.rkllm_clear_kv_cache = rkllm_lib.rkllm_clear_kv_cache
         self.rkllm_clear_kv_cache.argtypes = [RKLLM_Handle_t, ctypes.c_int , ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int) ]
         self.rkllm_clear_kv_cache.restype = ctypes.c_int
+
+        self.rkllm_get_kv_cache_size = getattr(rkllm_lib, "rkllm_get_kv_cache_size", None)
+        if self.rkllm_get_kv_cache_size is not None:
+            self.rkllm_get_kv_cache_size.argtypes = [RKLLM_Handle_t, ctypes.POINTER(ctypes.c_int)]
+            self.rkllm_get_kv_cache_size.restype = ctypes.c_int
 
         self.rkllm_abort = rkllm_lib.rkllm_abort
 
@@ -225,6 +231,11 @@ class RKLLM(object):
         # Check the model type to construct parameters
         if model_input_type == RKLLMInputType.RKLLM_INPUT_TOKEN:
             token_input, prompt_cache_file = input
+            if max_new_tokens is not None and self.max_context_len > 0 and len(token_input) < self.max_context_len:
+                clamped_new = max(1, min(max_new_tokens, self.max_context_len - len(token_input)))
+                if clamped_new != max_new_tokens:
+                    logger.debug(f"Clamping max_new_tokens from {max_new_tokens} to {clamped_new} (prompt={len(token_input)}, max_ctx={self.max_context_len})")
+                    self.rkllm_infer_params.max_new_tokens = clamped_new
             token_array = (ctypes.c_int * len(token_input))(*token_input)
             
             rkllm_input.input_data.token_input.input_ids = ctypes.cast(token_array, ctypes.POINTER(ctypes.c_int32))
@@ -287,47 +298,62 @@ class RKLLM(object):
             prompt_postfix = ""
             self.set_chat_template(self.handle, ctypes.c_char_p(system_prompt.encode('utf-8')), ctypes.c_char_p(prompt_prefix.encode('utf-8')), ctypes.c_char_p(prompt_postfix.encode('utf-8')))
 
-        # Prepare prompt caching
-        if prompt_cache_file:
+        # Prepare prompt caching (supports either (load_file, save_file) tuple or legacy string)
+        load_cache_file = None
+        save_cache_file = None
+        if isinstance(prompt_cache_file, tuple) and len(prompt_cache_file) == 2:
+            load_cache_file, save_cache_file = prompt_cache_file
+        elif isinstance(prompt_cache_file, str) and prompt_cache_file:
+            load_cache_file = prompt_cache_file
+            save_cache_file = self.increase_prompt_cache_num_messages(prompt_cache_file, 2)
 
-            # Setting the flags to save the prompt cache
-            prompt_cache_file_path =f"{self.prompt_cache_dir}/{prompt_cache_file}"
+        self.rkllm_infer_params.prompt_cache_params = None
+        self.prompt_cache_params = None
+        load_cache_path = os.path.join(self.prompt_cache_dir, load_cache_file) if load_cache_file else None
+        save_cache_path = os.path.join(self.prompt_cache_dir, save_cache_file) if save_cache_file else None
 
-            # Load cache if already exists
-            if os.path.isfile(prompt_cache_file_path):
-                self.rkllm_load_prompt_cache(self.handle, ctypes.c_char_p((prompt_cache_file_path).encode('utf-8')))
+        if load_cache_path:
+            if os.path.isfile(load_cache_path):
+                logger.debug(f"Loading prompt cache file: {load_cache_file}")
+                self.rkllm_load_prompt_cache(self.handle, ctypes.c_char_p(load_cache_path.encode('utf-8')))
             else:
-                logger.warning(f"Not found expected prompt cache file for fast inference: {prompt_cache_file_path}!!!")
-   
-            # Prepare the new cache filename to save
-            new_prompt_cache_file = self.increase_prompt_cache_num_messages(prompt_cache_file, 2) # Assistant Response + Future User Message
-            new_prompt_cache_file_path =f"{self.prompt_cache_dir}/{new_prompt_cache_file}"
-            logger.debug(f"New prompt cache file will be created after inference: {new_prompt_cache_file}")
+                logger.debug(f"Prompt cache file not found (starting fresh prefill): {load_cache_file}")
 
-            # Set the prompt cache setting for the new inference
+        if save_cache_path:
+            logger.debug(f"New prompt cache file will be created after inference: {save_cache_file}")
             self.prompt_cache_params = RKLLMPromptCacheParam()
-            self.prompt_cache_params.save_prompt_cache = 1 
-            self.prompt_cache_params.prompt_cache_path = ctypes.c_char_p((new_prompt_cache_file_path).encode('utf-8'))
+            self.prompt_cache_params.save_prompt_cache = 1
+            self.prompt_cache_params.prompt_cache_path = ctypes.c_char_p(save_cache_path.encode('utf-8'))
             self.rkllm_infer_params.prompt_cache_params = ctypes.pointer(self.prompt_cache_params)
 
         # Run the RKLLM model with the input
-        logger.debug(f"Executing rkllm inference...")
-        self.rkllm_run(self.handle, ctypes.byref(rkllm_input), ctypes.byref(self.rkllm_infer_params), None)
-        logger.debug(f"Finished inference")
-
-        # Delete previous old prompt cache if exists
-        if os.path.exists(f"{self.prompt_cache_dir}/{prompt_cache_file}"):
-            logger.debug(f"Removing old prompt cache file: {prompt_cache_file}")
-            os.remove(f"{self.prompt_cache_dir}/{prompt_cache_file}")
-
-        # Reset sampling_params to NULL after run (avoid dangling pointer)
-        if sampling_params is not None:
+        ret = 0
+        try:
+            logger.debug("Executing rkllm inference...")
+            ret = self.rkllm_run(self.handle, ctypes.byref(rkllm_input), ctypes.byref(self.rkllm_infer_params), None)
+            logger.debug(f"Finished inference (ret={ret})")
+        finally:
+            # Always reset per-request pointers so subsequent calls cannot dangle or reuse stale cache params
             self.rkllm_infer_params.sampling_params = None
-        # Reset max_new_tokens to 0 after run (<=0 means use init value)
-        if max_new_tokens is not None:
+            self.rkllm_infer_params.prompt_cache_params = None
+            self.prompt_cache_params = None
             self.rkllm_infer_params.max_new_tokens = 0
- 
-        return
+
+        if ret != 0:
+            logger.error(f"rkllm_run returned error code {ret}")
+            if save_cache_path and os.path.isfile(save_cache_path):
+                try:
+                    os.remove(save_cache_path)
+                except OSError:
+                    pass
+        elif load_cache_path and load_cache_path != save_cache_path and os.path.isfile(load_cache_path):
+            logger.debug(f"Removing old prompt cache file: {load_cache_file}")
+            try:
+                os.remove(load_cache_path)
+            except OSError:
+                pass
+
+        return ret
 
     def abort(self):
         return self.rkllm_abort(self.handle)

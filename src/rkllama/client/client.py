@@ -326,6 +326,8 @@ def pull_model(model):
             sys.stdout.flush()
 
         # Progress bar
+        had_error = False
+        was_paused = False
         for line in response.iter_lines(decode_unicode=True):
             if line:
                 line = line.strip()
@@ -336,9 +338,16 @@ def pull_model(model):
                     except ValueError:
                         print(f"\n{line}")  # Displays non-numeric messages
                 else:
+                    if line.startswith("Error"):
+                        had_error = True
+                    elif line.startswith("Download paused") or line.startswith("Download cancelled"):
+                        was_paused = True
                     print(f"\n{line}")  # Displays other messages
 
-        print(f"\n{GREEN}Download complete.{RESET}")
+        if had_error:
+            print(f"\n{YELLOW}Partial download preserved. Re-run the same pull command to resume.{RESET}")
+        elif not was_paused:
+            print(f"\n{GREEN}Download complete.{RESET}")
     except requests.RequestException as e:
         print(f"Error connecting to server: {e}")
 

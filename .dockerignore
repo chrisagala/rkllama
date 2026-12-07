@@ -1,1 +1,13 @@
 models/
+.venv/
+.git/
+build/
+tests/
+webui/
+documentation/
+converter/
+*.egg-info/
+__pycache__/
+*.pyc
+*.pyo
+.DS_Store

@@ -8,6 +8,7 @@ global_text = []
 split_byte_data = bytes(b"")
 last_embeddings = []
 global_metrics = []
+global_error = [False]
 
 
 # Definir la fonction de rappel
@@ -34,6 +35,7 @@ def callback_impl(result, userdata, status):
         sys.stdout.flush()
     elif status == LLMCallState.RKLLM_RUN_ERROR:
         global_status = status
+        global_error[0] = True
         print("Execution Error")
         sys.stdout.flush()
     elif status == LLMCallState.RKLLM_RUN_NORMAL:

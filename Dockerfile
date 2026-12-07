@@ -79,8 +79,9 @@ COPY ./src /opt/rkllama/src
 RUN mkdir /opt/rkllama/models
 COPY README.md LICENSE pyproject.toml /opt/rkllama/
 
-# Install RKllama project
-RUN pip install --no-cache-dir .
+# Install RKllama project (cache pip downloads across rebuilds)
+RUN --mount=type=cache,target=/root/.cache/pip \
+    pip install .
 
 EXPOSE 8080
 

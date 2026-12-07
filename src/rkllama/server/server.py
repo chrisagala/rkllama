@@ -18,6 +18,7 @@ from rkllama.api.format_utils import strtobool, openai_to_ollama_chat_request, o
 from rkllama.api.model_utils import (
     extract_model_details, 
     get_huggingface_model_info,
+    get_model_modalities,
     get_property_modelfile, get_model_full_options, find_rkllm_model_name, is_rkllm_model, is_gguf_model, get_gguf_model_path
 )
 from rkllama.api.worker import WorkerManager
@@ -120,7 +121,7 @@ def create_modelfile(huggingface_path="", From="", system="", model_name=None, o
         f'MIROSTAT_ETA={_opt("mirostat_eta", "default_mirostat_eta")}',
     ]
 
-    # Optional native template & multimodal vision parameters
+    # Optional native template & multimodal vision/audio parameters
     optional_string_keys = [
         ("system_prompt", "SYSTEM_PROMPT"),
         ("prompt_prefix", "PROMPT_PREFIX"),
@@ -128,11 +129,17 @@ def create_modelfile(huggingface_path="", From="", system="", model_name=None, o
         ("img_start", "IMG_START"),
         ("img_end", "IMG_END"),
         ("img_content", "IMG_CONTENT"),
+        ("audio_start", "AUDIO_START"),
+        ("audio_end", "AUDIO_END"),
+        ("audio_content", "AUDIO_CONTENT"),
+        ("vision_encoder", "VISION_ENCODER"),
+        ("audio_encoder", "AUDIO_ENCODER"),
     ]
     optional_scalar_keys = [
         ("image_width", "IMAGE_WIDTH"),
         ("image_height", "IMAGE_HEIGHT"),
         ("n_image_tokens", "N_IMAGE_TOKENS"),
+        ("enable_prompt_cache", "ENABLE_PROMPT_CACHE"),
     ]
     for opt_key, mf_key in optional_string_keys:
         val = opts.get(opt_key)
@@ -998,6 +1005,12 @@ _UPLOAD_MODELFILE_OPTION_KEYS = (
     "img_start",
     "img_end",
     "img_content",
+    "audio_start",
+    "audio_end",
+    "audio_content",
+    "vision_encoder",
+    "audio_encoder",
+    "enable_prompt_cache",
 )
 
 
@@ -1489,6 +1502,7 @@ def list_ollama_models():
                     
                     # Extract parameter size and quantization details if available
                     model_details = extract_model_details(file)
+                    modalities = get_model_modalities(subdir, models_dir)
                     
                     models.append({
                         "name": subdir,        # Use simplified name like qwen:3b
@@ -1498,6 +1512,7 @@ def list_ollama_models():
                         ).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
                         "size": size,
                         "digest": "",               # Ollama field (not used but included for compatibility)
+                        "modalities": modalities,
                         "details": {
                             "format": "rkllm" if file.endswith(".rkllm") else "gguf" ,
                             "family": "llama",      # Default family
@@ -1860,10 +1875,15 @@ def show_model_info():
         else:
             parameters_str = f"{parameter_count/1_000_000:.1f}M".replace('.0M', 'M')
     
-    # Capabilities based on model family. ### Github Copilot requires this
+    # Capabilities based on model family and detected multimodal encoders
+    modalities = get_model_modalities(model_name, rkllama.config.get_path("models"))
     capabilities = ["completion"]
     if family in ["qwen2", "phi", "llama3", "mistral"]:
         capabilities.append("tools")
+    if modalities.get("vision"):
+        capabilities.append("vision")
+    if modalities.get("audio"):
+        capabilities.append("audio")
 	
     model_format = "rkllm" if model_file.endswith(".rkllm") else "gguf"
     if model_format == "gguf":
@@ -1884,6 +1904,7 @@ def show_model_info():
         "system": system_prompt,
         "name": model_name,
         "tokenizer_source": tokenizer_source,
+        "modalities": modalities,
         "details": {
             "parent_model": huggingface_path or "",
             "format": model_format,
@@ -2030,7 +2051,11 @@ def generate_ollama():
         system = data.get('system', '')
         stream = data.get('stream', True)
         enable_thinking = data.get('enable_thinking', (data.get('think', None))) # Ollama now uses 'think' in some versions
-        images = data.get('images', None)  # For multimodal inputs
+        images = data.get('images', None)  # For multimodal image inputs
+        audios = data.get('audios', None)
+        if audios is None and data.get('audio') is not None:
+            raw_aud = data.get('audio')
+            audios = raw_aud if isinstance(raw_aud, list) else [raw_aud]
         
         # Support format options for structured JSON output
         format_spec = data.get('format')
@@ -2093,6 +2118,7 @@ def generate_ollama():
             enable_thinking=enable_thinking,
             is_openai_request=is_openai_request,
             images=images,
+            audios=audios,
             max_context_len=loaded_ctx
         )
     except Exception as e:
@@ -2167,14 +2193,23 @@ def chat_ollama():
                 # Don't add system message to filtered messages
             else:
                 filtered_messages.append(message)
-                # CHeck for images in user messages for multimodal
-                if message.get('role') == 'user' and 'images' in message:
-                    if 'images' not in data:
-                        data['images'] = []
-                    data['images'].extend(message['images'])
+                # Check for images and audios in user messages for multimodal
+                if message.get('role') == 'user':
+                    if 'images' in message and message['images']:
+                        data.setdefault('images', []).extend(message['images'])
+                    if 'audios' in message and message['audios']:
+                        data.setdefault('audios', []).extend(message['audios'])
+                    elif 'audio' in message and message['audio']:
+                        raw_aud = message['audio']
+                        data.setdefault('audios', []).extend(raw_aud if isinstance(raw_aud, list) else [raw_aud])
         
-        # Review the images in messages
-        images = data.get('images', None)
+        # Review the images and audios in messages / top-level payload
+        images = data.get('images', None) or None
+        audios = data.get('audios', None)
+        if audios is None and data.get('audio') is not None:
+            raw_aud = data.get('audio')
+            audios = raw_aud if isinstance(raw_aud, list) else [raw_aud]
+        audios = audios or None
 
         # Only use the extracted system message or explicit system parameter if provided
         if system_in_messages or system:
@@ -2225,6 +2260,7 @@ def chat_ollama():
               enable_thinking=enable_thinking,
               is_openai_request=is_openai_request,
               images=images,
+              audios=audios,
               max_context_len=loaded_ctx)
 
     except Exception as e:

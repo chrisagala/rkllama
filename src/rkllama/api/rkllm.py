@@ -271,45 +271,121 @@ class RKLLM(object):
             rkllm_input.input_data.embed_input.n_tokens = ctypes.c_size_t(num_tokens)
         
         elif model_input_type == RKLLMInputType.RKLLM_INPUT_MULTIMODAL:
-            prompt_input, image_embed, n_image_tokens, image_width, image_height, num_images, video_embed, n_frame_per_video, frame_width, frame_height, n_video, prompt_cache_file = input
+            if len(input) == 15:
+                (
+                    prompt_input,
+                    image_embed,
+                    n_image_tokens,
+                    image_width,
+                    image_height,
+                    num_images,
+                    video_embed,
+                    n_frame_per_video,
+                    frame_width,
+                    frame_height,
+                    n_video,
+                    audio_embed,
+                    n_audio_tokens,
+                    num_audio,
+                    prompt_cache_file,
+                ) = input
+            else:
+                (
+                    prompt_input,
+                    image_embed,
+                    n_image_tokens,
+                    image_width,
+                    image_height,
+                    num_images,
+                    video_embed,
+                    n_frame_per_video,
+                    frame_width,
+                    frame_height,
+                    n_video,
+                    prompt_cache_file,
+                ) = input
+                audio_embed, n_audio_tokens, num_audio = None, 0, 0
 
-            # Prompt
-            rkllm_input.input_data.multimodal_input.prompt = prompt_input.encode("utf-8")
-            
-            # Check if images or video input
-            if num_images > 0:
-                # Image Embedding
-                logger.debug(f"Running multimodal inference with {num_images} images, each of size {image_width}x{image_height}, and {n_image_tokens} image tokens.")
-                arr = image_embed.flatten().astype(np.float32)
-                rkllm_input.input_data.multimodal_input.image.image_embed = arr.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
-                rkllm_input.input_data.multimodal_input.image.n_image_tokens = ctypes.c_size_t(n_image_tokens)
-                rkllm_input.input_data.multimodal_input.image.n_image = ctypes.c_size_t(num_images)
-                rkllm_input.input_data.multimodal_input.image.image_start = options.get("img_start", "").encode("utf-8")
-                rkllm_input.input_data.multimodal_input.image.image_end = options.get("img_end", "").encode("utf-8")
-                rkllm_input.input_data.multimodal_input.image.image_content = options.get("img_content", "").encode("utf-8")
-                rkllm_input.input_data.multimodal_input.image.image_width = ctypes.c_size_t(image_width)
-                rkllm_input.input_data.multimodal_input.image.image_height = ctypes.c_size_t(image_height)
-                
+            # Keep C-pointer backing buffers alive for the duration of rkllm_run
+            _mm_keepalive = []
+            opts = options or {}
 
-            else:   
-                # Video Embedding
-                logger.debug(f"Running multimodal inference with {n_video} videos, each of size {frame_width}x{frame_height}, and {n_frame_per_video} frames per video.")
-                arr = video_embed.flatten().astype(np.float32)
-                rkllm_input.input_data.multimodal_input.video.video_embed = arr.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
-                rkllm_input.input_data.multimodal_input.video.n_frame_per_video = ctypes.c_size_t(n_frame_per_video)
-                rkllm_input.input_data.multimodal_input.video.n_video = ctypes.c_size_t(n_video)
-                rkllm_input.input_data.multimodal_input.video.video_start = options.get("video_start", "").encode("utf-8")
-                rkllm_input.input_data.multimodal_input.video.video_end = options.get("video_end", "").encode("utf-8")
-                rkllm_input.input_data.multimodal_input.video.video_content = options.get("video_content", "").encode("utf-8")
-                rkllm_input.input_data.multimodal_input.video.frame_width = ctypes.c_size_t(frame_width)
-                rkllm_input.input_data.multimodal_input.video.frame_height = ctypes.c_size_t(frame_height)
-                
+            rkllm_input.role = b"user"
+            if "enable_thinking" in opts:
+                think_val = opts.get("enable_thinking")
+                rkllm_input.enable_thinking = (
+                    think_val
+                    if isinstance(think_val, bool)
+                    else str(think_val).strip().lower() in ("true", "1", "yes", "on")
+                )
+            else:
+                rkllm_input.enable_thinking = False
+
+            prompt_bytes = prompt_input.encode("utf-8")
+            _mm_keepalive.append(prompt_bytes)
+            rkllm_input.input_data.multimodal_input.prompt = prompt_bytes
+
+            # Populate image, video, and audio modalities independently (supports simultaneous image + audio)
+            if num_images and num_images > 0 and image_embed is not None:
+                logger.debug(
+                    f"Running multimodal inference with {num_images} image(s), "
+                    f"{image_width}x{image_height}, {n_image_tokens} image tokens."
+                )
+                img_arr = np.ascontiguousarray(image_embed, dtype=np.float32).ravel()
+                img_start_b = str(opts.get("img_start", "")).encode("utf-8")
+                img_end_b = str(opts.get("img_end", "")).encode("utf-8")
+                img_content_b = str(opts.get("img_content", "")).encode("utf-8")
+                _mm_keepalive.extend([img_arr, img_start_b, img_end_b, img_content_b])
+
+                rkllm_input.input_data.multimodal_input.image.image_embed = img_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
+                rkllm_input.input_data.multimodal_input.image.n_image_tokens = ctypes.c_size_t(int(n_image_tokens))
+                rkllm_input.input_data.multimodal_input.image.n_image = ctypes.c_size_t(int(num_images))
+                rkllm_input.input_data.multimodal_input.image.image_start = img_start_b
+                rkllm_input.input_data.multimodal_input.image.image_end = img_end_b
+                rkllm_input.input_data.multimodal_input.image.image_content = img_content_b
+                rkllm_input.input_data.multimodal_input.image.image_width = ctypes.c_size_t(int(image_width or 0))
+                rkllm_input.input_data.multimodal_input.image.image_height = ctypes.c_size_t(int(image_height or 0))
+
+            if n_video and n_video > 0 and video_embed is not None:
+                logger.debug(
+                    f"Running multimodal inference with {n_video} video(s), "
+                    f"{frame_width}x{frame_height}, {n_frame_per_video} frames/video."
+                )
+                vid_arr = np.ascontiguousarray(video_embed, dtype=np.float32).ravel()
+                vid_start_b = str(opts.get("video_start", "")).encode("utf-8")
+                vid_end_b = str(opts.get("video_end", "")).encode("utf-8")
+                vid_content_b = str(opts.get("video_content", "")).encode("utf-8")
+                _mm_keepalive.extend([vid_arr, vid_start_b, vid_end_b, vid_content_b])
+
+                rkllm_input.input_data.multimodal_input.video.video_embed = vid_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
+                rkllm_input.input_data.multimodal_input.video.n_frame_per_video = ctypes.c_size_t(int(n_frame_per_video or 0))
+                rkllm_input.input_data.multimodal_input.video.n_video = ctypes.c_size_t(int(n_video))
+                rkllm_input.input_data.multimodal_input.video.video_start = vid_start_b
+                rkllm_input.input_data.multimodal_input.video.video_end = vid_end_b
+                rkllm_input.input_data.multimodal_input.video.video_content = vid_content_b
+                rkllm_input.input_data.multimodal_input.video.frame_width = ctypes.c_size_t(int(frame_width or 0))
+                rkllm_input.input_data.multimodal_input.video.frame_height = ctypes.c_size_t(int(frame_height or 0))
+
+            if num_audio and num_audio > 0 and audio_embed is not None:
+                logger.debug(
+                    f"Running multimodal inference with {num_audio} audio clip(s), "
+                    f"{n_audio_tokens} audio tokens."
+                )
+                aud_arr = np.ascontiguousarray(audio_embed, dtype=np.float32).ravel()
+                aud_start_b = str(opts.get("audio_start", "<|audio>")).encode("utf-8")
+                aud_end_b = str(opts.get("audio_end", "<audio|>")).encode("utf-8")
+                aud_content_b = str(opts.get("audio_content", "<|audio|>")).encode("utf-8")
+                _mm_keepalive.extend([aud_arr, aud_start_b, aud_end_b, aud_content_b])
+
+                rkllm_input.input_data.multimodal_input.audio.audio_embed = aud_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
+                rkllm_input.input_data.multimodal_input.audio.n_audio_tokens = ctypes.c_size_t(int(n_audio_tokens))
+                rkllm_input.input_data.multimodal_input.audio.n_audio = ctypes.c_size_t(int(num_audio))
+                rkllm_input.input_data.multimodal_input.audio.audio_start = aud_start_b
+                rkllm_input.input_data.multimodal_input.audio.audio_end = aud_end_b
+                rkllm_input.input_data.multimodal_input.audio.audio_content = aud_content_b
 
             # Reset chat template. Input already generated by the tokenizer
-            system_prompt = ""
-            prompt_prefix = ""
-            prompt_postfix = ""
-            self.set_chat_template(self.handle, ctypes.c_char_p(system_prompt.encode('utf-8')), ctypes.c_char_p(prompt_prefix.encode('utf-8')), ctypes.c_char_p(prompt_postfix.encode('utf-8')))
+            self.set_chat_template(self.handle, ctypes.c_char_p(b""), ctypes.c_char_p(b""), ctypes.c_char_p(b""))
 
         # Prepare prompt caching (supports either (load_file, save_file) tuple or legacy string)
         load_cache_file = None

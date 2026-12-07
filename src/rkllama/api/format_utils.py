@@ -331,29 +331,63 @@ def openai_to_ollama_chat_request(openai_payload: dict) -> dict:
         if passthrough_key in openai_payload:
             ollama_payload[passthrough_key] = openai_payload[passthrough_key]
 
-    # Multimodal Support: handle images in messages
+    # Multimodal Support: handle images and audio in messages (image_url, input_audio, audio_url)
     for message in ollama_payload["messages"]:
         if message.get("role") in ["user"]:
             content = message.get("content", "")
             if isinstance(content, list):
-                # If content is already a list, process each item
                 images = []
+                audios = []
                 content_tmp = []
                 for item in content:
-                    if isinstance(item, dict) and item.get("type") == "image_url" and "image_url" in item:
-                        image_url = item["image_url"]["url"]
-                        images.append(image_url)
-                    elif isinstance(item, dict) and item.get("type") == "text" and "text" in item:
-                        # Only keep non-image items in content
+                    if not isinstance(item, dict):
+                        continue
+                    item_type = item.get("type")
+                    if item_type == "image_url" and "image_url" in item:
+                        img_entry = item["image_url"]
+                        image_url = img_entry["url"] if isinstance(img_entry, dict) else img_entry
+                        if image_url:
+                            images.append(image_url)
+                    elif item_type == "input_audio" and "input_audio" in item:
+                        aud_entry = item["input_audio"]
+                        if isinstance(aud_entry, dict) and aud_entry.get("data"):
+                            fmt = (aud_entry.get("format") or "wav").strip().lower()
+                            raw_data = aud_entry["data"]
+                            if raw_data.startswith("data:"):
+                                audios.append(raw_data)
+                            else:
+                                audios.append(f"data:audio/{fmt};base64,{raw_data}")
+                    elif item_type == "audio_url" and "audio_url" in item:
+                        aud_entry = item["audio_url"]
+                        audio_url = aud_entry["url"] if isinstance(aud_entry, dict) else aud_entry
+                        if audio_url:
+                            audios.append(audio_url)
+                    elif item_type == "text" and "text" in item:
                         content_tmp.append(item["text"])
                 if images:
                     message["images"] = images
-                    message["content"] = ". ".join(content_tmp) if content_tmp else ""
-            elif isinstance(content, dict) and content.get("type") == "image_url" and "image_url" in content:
-                # Single image content
-                image_url = content["image_url"]["url"]
-                message["images"] = [image_url]
-                message["content"] = ""
+                if audios:
+                    message["audios"] = audios
+                if images or audios or content_tmp:
+                    message["content"] = "\n".join(content_tmp) if content_tmp else ""
+            elif isinstance(content, dict):
+                if content.get("type") == "image_url" and "image_url" in content:
+                    img_entry = content["image_url"]
+                    image_url = img_entry["url"] if isinstance(img_entry, dict) else img_entry
+                    message["images"] = [image_url]
+                    message["content"] = ""
+                elif content.get("type") == "input_audio" and "input_audio" in content:
+                    aud_entry = content["input_audio"]
+                    if isinstance(aud_entry, dict) and aud_entry.get("data"):
+                        fmt = (aud_entry.get("format") or "wav").strip().lower()
+                        raw_data = aud_entry["data"]
+                        message["audios"] = [raw_data if raw_data.startswith("data:") else f"data:audio/{fmt};base64,{raw_data}"]
+                        message["content"] = ""
+                elif content.get("type") == "audio_url" and "audio_url" in content:
+                    aud_entry = content["audio_url"]
+                    audio_url = aud_entry["url"] if isinstance(aud_entry, dict) else aud_entry
+                    message["audios"] = [audio_url]
+                    message["content"] = ""
     
     return ollama_payload
 

@@ -75,7 +75,17 @@ def _kill_orphaned_workers():
         logger.info("Reaped %d orphaned worker(s) from previous run", killed)
 
 from datetime import datetime, timedelta
-from.model_utils import get_model_size, get_encoder_model_path, get_property_modelfile, is_rkllm_model, is_gguf_model, get_rknn_onnx_files_from_model
+from .model_utils import (
+    get_model_size,
+    get_encoder_model_path,
+    get_vision_encoder_path,
+    get_audio_encoder_path,
+    resolve_multimodal_tags,
+    get_property_modelfile,
+    is_rkllm_model,
+    is_gguf_model,
+    get_rknn_onnx_files_from_model,
+)
 from .classes import *
 from .callback import *
     
@@ -89,6 +99,7 @@ WORKER_TASK_UNLOAD_MODEL = "UNLOAD"
 WORKER_TASK_EMBEDDING = "EMBEDDING"
 WORKER_TASK_INFERENCE = "INFERENCE"
 WORKER_TASK_VISION_ENCODER = "VISION_ENCODER"
+WORKER_TASK_AUDIO_ENCODER = "AUDIO_ENCODER"
 WORKER_TASK_FINISHED = "<RKLLM_TASK_FINISHED>"
 WORKER_TASK_ERROR = "<RKLLM_TASK_ERROR>"
 WORKER_TASK_ABORT_INFERENCE = "ABORT"
@@ -100,25 +111,19 @@ WORKER_TASK_GENERATE_TRANSLATION = "GENERATE_TRANSLATION"
 
 
 def run_encoder(model_input):
-    """
-    Run the vision encoder to get the image embedding
-    Args:
-        model_input (tuple): (model_encoder_path, image_path)
-        rknn_pipe (Pipe): Pipe to return the image embedding
-    Returns:
-        np.ndarray: Image embedding
-    """
-
+    """Run the vision encoder to get (image_embeddings, n_image_tokens, width, height)."""
     from .rknnlite import run_vision_encoder
 
-    # Get the arguments for the call
     model_encoder_path, images_source, image_width, image_height = model_input
+    return run_vision_encoder(model_encoder_path, images_source, image_width, image_height)
 
-    # Run the visionencder to get the image embedding
-    image_embeddings = run_vision_encoder(model_encoder_path, images_source, image_width, image_height)
-    
-    # Send the encoded image to the main process
-    return image_embeddings
+
+def run_audio_encoder_task(model_input):
+    """Run the audio encoder to get (audio_embeddings, n_audio_tokens)."""
+    from .rknnlite import run_audio_encoder
+
+    model_encoder_path, audios_source = model_input
+    return run_audio_encoder(model_encoder_path, audios_source)
 
 
 
@@ -374,13 +379,14 @@ def run_rkllm_worker(name, task_queue, result_queue, abort_flag, model_path, mod
             
             elif task == WORKER_TASK_VISION_ENCODER:
                 logger.info(f"Running vision encoder for model {name}...")
-                # Run the vision encoder to get the image embedding
                 img_encoded = run_encoder(model_input)
+                child_conn.send(img_encoded)
+                child_conn.close()
 
-                # Send the encoded image 
-                child_conn.send(img_encoded)  
-
-                # Close the connection
+            elif task == WORKER_TASK_AUDIO_ENCODER:
+                logger.info(f"Running audio encoder for model {name}...")
+                aud_encoded = run_audio_encoder_task(model_input)
+                child_conn.send(aud_encoded)
                 child_conn.close()
 
             else:
@@ -1266,105 +1272,145 @@ class WorkerManager:
             return parent_conn
 
     
-    def multimodal(self, model_name, prompt_input, images, prompt_cache_file, options, video = None):
-        """
-        Send a inference task to the corresponding model worker for multimodal input
-        
-        Args:
-            model_name (str): Model name to invoke
-            prompt_input (str): Input of the model
-            image_embed (np.ndarray): Image embedding
-            n_image_tokens (int): Number of image tokens
-            image_width (int): Width of the image
-            image_height (int): Height of the image
-            prompt_cache_file (str): Prompt cache file
-        Returns:
-            Connection (Pipe): result parent connection pipe to receive the response.
-        """
+    @staticmethod
+    def _optional_int_modelfile(model_name, prop_name):
+        raw = get_property_modelfile(model_name, prop_name, rkllama.config.get_path("models"))
+        if raw is None or str(raw).strip() == "":
+            return None
+        try:
+            return int(float(str(raw).strip().strip('"\'')))
+        except (TypeError, ValueError):
+            return None
 
+    def multimodal(self, model_name, prompt_input, images=None, prompt_cache_file=None, options=None, video=None, audios=None):
+        """Send a multimodal inference task (image, audio, or simultaneous image + audio) to the model worker."""
         if model_name in self.workers.keys():
+            image_embed = None
+            n_image_tokens = 0
+            image_width = 0
+            image_height = 0
+            num_images = len(images) if images else 0
 
-            # Get the path of the vision encoder model
-            model_encoder_path = get_encoder_model_path(model_name)
+            if num_images > 0:
+                model_encoder_path = get_vision_encoder_path(model_name)
+                if model_encoder_path is None:
+                    raise RuntimeError(f"No vision encoder model (.rknn) found for: {model_name}")
 
-            # Check if the encoder model is available
-            if model_encoder_path is None:
-                # No vision encoder model available for this RKLLM model
-                raise RuntimeError(f"No encoder model (.rknn) found for : {model_name}")
+                mf_width = self._optional_int_modelfile(model_name, "IMAGE_WIDTH")
+                mf_height = self._optional_int_modelfile(model_name, "IMAGE_HEIGHT")
+                mf_tokens = self._optional_int_modelfile(model_name, "N_IMAGE_TOKENS")
 
-            # Get properties of the encoder model
-            image_width = int(get_property_modelfile(model_name, 'IMAGE_WIDTH', rkllama.config.get_path("models"))) 
-            image_height = int(get_property_modelfile(model_name, 'IMAGE_HEIGHT', rkllama.config.get_path("models"))) 
-            n_image_tokens = int(get_property_modelfile(model_name, 'N_IMAGE_TOKENS', rkllama.config.get_path("models"))) 
-            num_images = len(images)
+                enc_result = self.get_images_embed(model_name, model_encoder_path, images, mf_width, mf_height)
+                if enc_result is None:
+                    raise RuntimeError(f"Unexpected error encoding image for model: {model_name}")
 
-            # Prepare the image input embed for multimodal
-            image_embed  =  self.get_images_embed(model_name, model_encoder_path, images, image_width, image_height)
+                if isinstance(enc_result, tuple) and len(enc_result) == 4:
+                    image_embed, auto_tokens, auto_w, auto_h = enc_result
+                    n_image_tokens = mf_tokens or auto_tokens
+                    image_width = mf_width or auto_w
+                    image_height = mf_height or auto_h
+                else:
+                    image_embed = enc_result
+                    n_image_tokens = mf_tokens or 0
+                    image_width = mf_width or 0
+                    image_height = mf_height or 0
 
-            # Check if the image was encoded correctly
-            if image_embed is None:
-                # Error encoding the image. Return
-                raise RuntimeError(f"Unexpected error encoding image for model : {model_name}")
-            
-            # Prepare all the inputs for the multimodal inference. For now only image
-            #model_input = (prompt_input, image_embed, n_image_tokens, image_width, image_height, num_images, video_embed, n_frame_per_video, frame_width, frame_height, n_video, prompt_cache_file)
-            model_input = (prompt_input, image_embed, n_image_tokens, image_width, image_height, num_images, None, None, None, None, None, prompt_cache_file)
-            
-            # Send the inference task
-            parent_conn = self.send_task(model_name, (WORKER_TASK_INFERENCE,RKLLMInferMode.RKLLM_INFER_GENERATE, RKLLMInputType.RKLLM_INPUT_MULTIMODAL, model_input, options))
-            
-            # Clear the cache to save memory. Load Prompt caching file is enable before the new inference
+            audio_embed = None
+            n_audio_tokens = 0
+            num_audio = len(audios) if audios else 0
+
+            if num_audio > 0:
+                audio_encoder_path = get_audio_encoder_path(model_name)
+                if audio_encoder_path is None:
+                    raise RuntimeError(f"No audio encoder model (.rknn) found for: {model_name}")
+
+                aud_result = self.get_audios_embed(model_name, audio_encoder_path, audios)
+                if aud_result is None:
+                    raise RuntimeError(f"Unexpected error encoding audio for model: {model_name}")
+
+                audio_embed, n_audio_tokens = aud_result
+
+            # Merge resolved multimodal delimiter tags (Modelfile overrides or Gemma 4 / Qwen-VL defaults)
+            effective_options = dict(options or {})
+            tags = resolve_multimodal_tags(model_name, effective_options, rkllama.config.get_path("models"))
+            effective_options.update(tags)
+
+            model_input = (
+                prompt_input,
+                image_embed,
+                n_image_tokens,
+                image_width,
+                image_height,
+                num_images,
+                None,
+                None,
+                None,
+                None,
+                0,
+                audio_embed,
+                n_audio_tokens,
+                num_audio,
+                prompt_cache_file,
+            )
+
+            parent_conn = self.send_task(
+                model_name,
+                (WORKER_TASK_INFERENCE, RKLLMInferMode.RKLLM_INFER_GENERATE, RKLLMInputType.RKLLM_INPUT_MULTIMODAL, model_input, effective_options),
+            )
             self.clear_cache_worker(model_name)
-            
-            # Return the request parent pipe connection
             return parent_conn
 
         return None
 
-
-    def get_images_embed(self, model_name, model_encoder_path, images, image_width, image_height) -> None:
-        """
-        Send a vision encoder task to the corresponding model worker
-        
-        Args:
-            model_name (str): Model name to invoke
-            model_encoder_path (str): Path of the vision encoder model
-            images (list): List of image paths/base64/urls
-            image_width (int): Width of the image
-            image_height (int): Height of the image
-        """
+    def get_images_embed(self, model_name, model_encoder_path, images, image_width=None, image_height=None):
+        """Send a vision encoder task to the corresponding model worker."""
         if model_name in self.workers.keys():
-            
-            # Get model encoder size
             model_encoder_size = os.path.getsize(model_encoder_path)
-            # Check if available meory in server for encoder
             if not self.is_memory_available_for_model(model_encoder_size):
-                # Unload the oldest model until memory avilable
                 self.unload_oldest_models_from_memory(model_encoder_size)
 
-            # Prepare the input for the vision encoder
             model_input = (model_encoder_path, images, image_width, image_height)
+            parent_pipe = self.send_task(model_name, (WORKER_TASK_VISION_ENCODER, None, None, model_input, None))
 
-            # Send the Encoder task of the image
-            parent_pipe = self.send_task(model_name, (WORKER_TASK_VISION_ENCODER,None, None, model_input, None))  
-
-            # Wait to confirm output of the image encoder
-            if parent_pipe.poll(int(rkllama.config.get('model', 'max_seconds_waiting_worker_response'))):
+            timeout = int(rkllama.config.get("model", "max_seconds_waiting_worker_response"))
+            if parent_pipe.poll(timeout):
                 image_embed = parent_pipe.recv()
-                # Close the parent connection
                 parent_pipe.close()
             else:
-                # Error ENcoding the image. Return
-                logger.error(f"No response received by the Worker of the model {model_name} in {int(rkllama.config.get('model', 'max_seconds_waiting_worker_response'))} seconds.")
-                # Close the parent connection
+                logger.error(f"No response received from vision encoder for {model_name} in {timeout}s.")
                 parent_pipe.close()
                 return None
-            
-            if isinstance(image_embed, str) and image_embed ==  WORKER_TASK_ERROR:
+
+            if isinstance(image_embed, str) and image_embed == WORKER_TASK_ERROR:
                 return None
-      
-            # Return the image
-            return image_embed;
+
+            return image_embed
+        return None
+
+    def get_audios_embed(self, model_name, model_encoder_path, audios):
+        """Send an audio encoder task to the corresponding model worker."""
+        if model_name in self.workers.keys():
+            model_encoder_size = os.path.getsize(model_encoder_path)
+            if not self.is_memory_available_for_model(model_encoder_size):
+                self.unload_oldest_models_from_memory(model_encoder_size)
+
+            model_input = (model_encoder_path, audios)
+            parent_pipe = self.send_task(model_name, (WORKER_TASK_AUDIO_ENCODER, None, None, model_input, None))
+
+            timeout = int(rkllama.config.get("model", "max_seconds_waiting_worker_response"))
+            if parent_pipe.poll(timeout):
+                audio_result = parent_pipe.recv()
+                parent_pipe.close()
+            else:
+                logger.error(f"No response received from audio encoder for {model_name} in {timeout}s.")
+                parent_pipe.close()
+                return None
+
+            if isinstance(audio_result, str) and audio_result == WORKER_TASK_ERROR:
+                return None
+
+            return audio_result
+        return None
 
 
 

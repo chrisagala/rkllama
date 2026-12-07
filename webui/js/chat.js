@@ -18,9 +18,18 @@ const DEFAULT_PARAMS = {
   context_overflow_strategy: 'trim'
 };
 
-let chatHistory = []; // [{ role: 'user'|'assistant', content: string, metrics?: object }]
+let chatHistory = []; // [{ role: 'user'|'assistant', content: string, metrics?: object, attachments?: object, images?: string[], audios?: string[] }]
 let chatParams = { ...DEFAULT_PARAMS };
 let runningModelContexts = new Map(); // modelName -> loaded context_length
+let modelModalitiesMap = new Map(); // modelName -> { vision: boolean, audio: boolean }
+let pendingImages = []; // [{ id, name, dataUrl, base64 }]
+let pendingAudios = []; // [{ id, name, dataUrl, base64 }]
+let mediaRecorder = null;
+let mediaStream = null;
+let recordedChunks = [];
+let isRecording = false;
+let recordingStartAt = 0;
+let recordingTimer = null;
 let lastContextState = {
   usedTokens: 0,
   maxContextLen: null,
@@ -59,7 +68,24 @@ function loadPersistedState() {
 
 function saveHistory() {
   try {
-    localStorage.setItem(STORAGE_KEY_HISTORY, JSON.stringify(chatHistory.slice(-60)));
+    // Strip raw base64 and data URLs before persisting to localStorage to stay within quota
+    const compact = chatHistory.slice(-60).map((m) => {
+      const entry = { role: m.role, content: m.content };
+      if (m.metrics) entry.metrics = m.metrics;
+      if (m.attachments) {
+        const imgs = Array.isArray(m.attachments.images)
+          ? m.attachments.images.map((item) => ({ name: item.name || 'image' }))
+          : [];
+        const auds = Array.isArray(m.attachments.audios)
+          ? m.attachments.audios.map((item) => ({ name: item.name || 'audio' }))
+          : [];
+        if (imgs.length || auds.length) {
+          entry.attachments = { images: imgs, audios: auds };
+        }
+      }
+      return entry;
+    });
+    localStorage.setItem(STORAGE_KEY_HISTORY, JSON.stringify(compact));
   } catch {
     // Ignore storage quota errors
   }
@@ -127,6 +153,340 @@ function readParamsFromDom() {
 
 function getSelectedModelName() {
   return document.getElementById('chatModelSelect')?.value || '';
+}
+
+function getSelectedModelModalities() {
+  const modelName = getSelectedModelName();
+  const mod = modelName ? modelModalitiesMap.get(modelName) : null;
+  return {
+    vision: Boolean(mod?.vision),
+    audio: Boolean(mod?.audio)
+  };
+}
+
+function readFileAsDataUrl(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const dataUrl = typeof reader.result === 'string' ? reader.result : '';
+      const commaIdx = dataUrl.indexOf(',');
+      const base64 = commaIdx >= 0 ? dataUrl.slice(commaIdx + 1) : dataUrl;
+      resolve({ dataUrl, base64 });
+    };
+    reader.onerror = () => reject(new Error(`Failed to read "${file.name || 'file'}"`));
+    reader.readAsDataURL(file);
+  });
+}
+
+function updateChatModalityUi() {
+  const { vision, audio } = getSelectedModelModalities();
+  const badgesEl = document.getElementById('chatModalityBadges');
+  const controlsEl = document.getElementById('chatMediaControls');
+  const imgBtn = document.getElementById('chatAttachImageBtn');
+  const audBtn = document.getElementById('chatAttachAudioBtn');
+  const micBtn = document.getElementById('chatRecordAudioBtn');
+  const chatInput = document.getElementById('chatInput');
+
+  if (badgesEl) {
+    const pills = [];
+    if (vision) {
+      pills.push(`<span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-sky-50 dark:bg-sky-950/50 text-sky-700 dark:text-sky-300 border border-sky-200/70 dark:border-sky-900/50">${icons.image}<span>Vision</span></span>`);
+    }
+    if (audio) {
+      pills.push(`<span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-violet-50 dark:bg-violet-950/50 text-violet-700 dark:text-violet-300 border border-violet-200/70 dark:border-violet-900/50">${icons.audio}<span>Audio</span></span>`);
+    }
+    badgesEl.innerHTML = pills.join('');
+    if (pills.length > 0) {
+      badgesEl.classList.remove('hidden');
+      badgesEl.classList.add('flex');
+    } else {
+      badgesEl.classList.add('hidden');
+      badgesEl.classList.remove('flex');
+    }
+  }
+
+  const toggleBtn = (btn, visible) => {
+    if (!btn) return;
+    if (visible) {
+      btn.classList.remove('hidden');
+      btn.classList.add('inline-flex');
+    } else {
+      btn.classList.add('hidden');
+      btn.classList.remove('inline-flex');
+    }
+  };
+
+  toggleBtn(imgBtn, vision);
+  toggleBtn(audBtn, audio);
+  toggleBtn(micBtn, audio);
+
+  if (controlsEl) {
+    if (vision || audio) {
+      controlsEl.classList.remove('hidden');
+      controlsEl.classList.add('flex');
+    } else {
+      controlsEl.classList.add('hidden');
+      controlsEl.classList.remove('flex');
+    }
+  }
+
+  if (chatInput) {
+    if (vision && audio) {
+      chatInput.placeholder = 'Message, paste/drop images or attach/record audio... (Enter to send)';
+    } else if (vision) {
+      chatInput.placeholder = 'Message or paste/drop an image... (Enter to send)';
+    } else if (audio) {
+      chatInput.placeholder = 'Message or attach/record audio... (Enter to send)';
+    } else {
+      chatInput.placeholder = 'Send a message... (Enter to send, Shift+Enter for newline)';
+    }
+  }
+
+  renderAttachmentTray();
+}
+
+function renderAttachmentTray() {
+  const tray = document.getElementById('chatAttachmentTray');
+  if (!tray) return;
+
+  const items = [];
+
+  if (isRecording) {
+    const elapsedSec = ((performance.now() - recordingStartAt) / 1000).toFixed(1);
+    items.push(`
+      <div class="inline-flex items-center gap-2 px-2.5 py-1.5 rounded-xl bg-rose-50 dark:bg-rose-950/50 border border-rose-200 dark:border-rose-900/60 text-rose-700 dark:text-rose-300 text-xs font-semibold">
+        <span class="w-2 h-2 rounded-full bg-rose-500 animate-pulse"></span>
+        <span>Recording <span data-role="recording-elapsed">${escapeHtml(elapsedSec)}s</span></span>
+      </div>`);
+  }
+
+  for (const img of pendingImages) {
+    items.push(`
+      <div class="relative group flex items-center gap-2 p-1.5 pr-2.5 rounded-xl bg-white dark:bg-zinc-900 border border-neutral-200 dark:border-neutral-800 shadow-sm">
+        <img src="${img.dataUrl}" alt="${escapeHtml(img.name)}" class="w-10 h-10 rounded-lg object-cover border border-neutral-200/70 dark:border-neutral-800">
+        <span class="text-[11px] font-medium text-neutral-700 dark:text-neutral-300 max-w-[120px] truncate">${escapeHtml(img.name)}</span>
+        <button type="button" data-action="remove-attachment" data-kind="image" data-id="${escapeHtml(img.id)}" class="ml-0.5 p-1 rounded-lg text-neutral-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/40 transition-colors" title="Remove image" aria-label="Remove image">&times;</button>
+      </div>`);
+  }
+
+  for (const aud of pendingAudios) {
+    items.push(`
+      <div class="flex items-center gap-2 px-2.5 py-1.5 rounded-xl bg-white dark:bg-zinc-900 border border-neutral-200 dark:border-neutral-800 shadow-sm">
+        <span class="text-violet-600 dark:text-violet-400 shrink-0">${icons.audio}</span>
+        <span class="text-[11px] font-medium text-neutral-700 dark:text-neutral-300 max-w-[130px] truncate">${escapeHtml(aud.name)}</span>
+        <audio controls src="${aud.dataUrl}" class="h-7 max-w-[150px]"></audio>
+        <button type="button" data-action="remove-attachment" data-kind="audio" data-id="${escapeHtml(aud.id)}" class="p-1 rounded-lg text-neutral-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/40 transition-colors" title="Remove audio" aria-label="Remove audio">&times;</button>
+      </div>`);
+  }
+
+  if (items.length === 0) {
+    tray.innerHTML = '';
+    tray.classList.add('hidden');
+    tray.classList.remove('flex');
+  } else {
+    tray.innerHTML = items.join('');
+    tray.classList.remove('hidden');
+    tray.classList.add('flex');
+  }
+}
+
+async function addImageFiles(fileList) {
+  const files = Array.from(fileList || []).filter((f) => f && f.type.startsWith('image/'));
+  if (files.length === 0) return;
+
+  const { vision } = getSelectedModelModalities();
+  if (!vision) {
+    showToast('Selected model does not have a vision encoder', 'error');
+    return;
+  }
+
+  for (const file of files) {
+    if (pendingImages.length >= 6) {
+      showToast('Maximum 6 images per message', 'info');
+      break;
+    }
+    if (file.size > 25 * 1024 * 1024) {
+      showToast(`Image "${file.name}" exceeds 25 MB limit`, 'error');
+      continue;
+    }
+    try {
+      const { dataUrl, base64 } = await readFileAsDataUrl(file);
+      pendingImages.push({
+        id: `img-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        name: file.name || 'image.png',
+        dataUrl,
+        base64
+      });
+    } catch (err) {
+      showToast(err.message, 'error');
+    }
+  }
+  renderAttachmentTray();
+}
+
+async function addAudioFiles(fileList) {
+  const files = Array.from(fileList || []).filter(
+    (f) => f && (f.type.startsWith('audio/') || /\.(wav|mp3|ogg|flac|m4a|webm|aac|opus)$/i.test(f.name || ''))
+  );
+  if (files.length === 0) return;
+
+  const { audio } = getSelectedModelModalities();
+  if (!audio) {
+    showToast('Selected model does not have an audio encoder', 'error');
+    return;
+  }
+
+  for (const file of files) {
+    if (pendingAudios.length >= 4) {
+      showToast('Maximum 4 audio clips per message', 'info');
+      break;
+    }
+    if (file.size > 50 * 1024 * 1024) {
+      showToast(`Audio "${file.name}" exceeds 50 MB limit`, 'error');
+      continue;
+    }
+    try {
+      const { dataUrl, base64 } = await readFileAsDataUrl(file);
+      pendingAudios.push({
+        id: `aud-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        name: file.name || 'audio.wav',
+        dataUrl,
+        base64
+      });
+    } catch (err) {
+      showToast(err.message, 'error');
+    }
+  }
+  renderAttachmentTray();
+}
+
+function setMicButtonRecordingState(recording) {
+  const btn = document.getElementById('chatRecordAudioBtn');
+  if (!btn) return;
+  if (recording) {
+    btn.classList.remove('border-neutral-200', 'dark:border-neutral-800', 'bg-white', 'dark:bg-zinc-900', 'text-neutral-600', 'dark:text-neutral-300');
+    btn.classList.add('border-rose-400', 'dark:border-rose-600', 'bg-rose-50', 'dark:bg-rose-950/60', 'text-rose-600', 'dark:text-rose-400');
+    btn.title = 'Stop recording';
+  } else {
+    btn.classList.add('border-neutral-200', 'dark:border-neutral-800', 'bg-white', 'dark:bg-zinc-900', 'text-neutral-600', 'dark:text-neutral-300');
+    btn.classList.remove('border-rose-400', 'dark:border-rose-600', 'bg-rose-50', 'dark:bg-rose-950/60', 'text-rose-600', 'dark:text-rose-400');
+    btn.title = 'Record audio from microphone';
+  }
+}
+
+function stopMicRecording() {
+  if (recordingTimer) {
+    clearInterval(recordingTimer);
+    recordingTimer = null;
+  }
+  if (mediaRecorder && mediaRecorder.state !== 'inactive') {
+    mediaRecorder.stop();
+  }
+  if (mediaStream) {
+    mediaStream.getTracks().forEach((t) => t.stop());
+    mediaStream = null;
+  }
+  isRecording = false;
+  setMicButtonRecordingState(false);
+}
+
+async function toggleMicRecording() {
+  if (isRecording) {
+    stopMicRecording();
+    return;
+  }
+
+  const { audio } = getSelectedModelModalities();
+  if (!audio) {
+    showToast('Selected model does not have an audio encoder', 'error');
+    return;
+  }
+
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia || typeof MediaRecorder === 'undefined') {
+    showToast('Microphone recording is not available in this browser context (requires HTTPS or localhost)', 'error');
+    return;
+  }
+
+  try {
+    mediaStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    const preferredTypes = ['audio/webm;codecs=opus', 'audio/webm', 'audio/ogg;codecs=opus', 'audio/mp4'];
+    const mimeType = preferredTypes.find((t) => MediaRecorder.isTypeSupported(t)) || '';
+    recordedChunks = [];
+    mediaRecorder = mimeType ? new MediaRecorder(mediaStream, { mimeType }) : new MediaRecorder(mediaStream);
+
+    mediaRecorder.ondataavailable = (ev) => {
+      if (ev.data && ev.data.size > 0) {
+        recordedChunks.push(ev.data);
+      }
+    };
+
+    mediaRecorder.onstop = async () => {
+      const actualType = mediaRecorder?.mimeType || mimeType || 'audio/webm';
+      const ext = actualType.includes('ogg') ? 'ogg' : actualType.includes('mp4') ? 'm4a' : 'webm';
+      const blob = new Blob(recordedChunks, { type: actualType });
+      recordedChunks = [];
+      if (blob.size > 0) {
+        const file = new File([blob], `recording-${new Date().toISOString().slice(11, 19).replace(/:/g, '-')}.${ext}`, { type: actualType });
+        await addAudioFiles([file]);
+      } else {
+        renderAttachmentTray();
+      }
+    };
+
+    mediaRecorder.start();
+    isRecording = true;
+    recordingStartAt = performance.now();
+    setMicButtonRecordingState(true);
+    renderAttachmentTray();
+
+    recordingTimer = setInterval(() => {
+      const elapsedEl = document.querySelector('[data-role="recording-elapsed"]');
+      if (elapsedEl) {
+        elapsedEl.textContent = `${((performance.now() - recordingStartAt) / 1000).toFixed(1)}s`;
+      }
+    }, 100);
+  } catch (err) {
+    stopMicRecording();
+    showToast(`Microphone error: ${err.message}`, 'error');
+  }
+}
+
+function buildMessageMediaHtml(attachments) {
+  if (!attachments) return '';
+  const parts = [];
+  const imgs = Array.isArray(attachments.images) ? attachments.images : [];
+  const auds = Array.isArray(attachments.audios) ? attachments.audios : [];
+
+  if (imgs.length > 0) {
+    const imgHtml = imgs
+      .map((img) => {
+        if (img.dataUrl) {
+          return `<img src="${img.dataUrl}" alt="${escapeHtml(img.name || 'image')}" class="max-h-44 max-w-[220px] rounded-xl object-cover border border-white/20 dark:border-neutral-800/40">`;
+        }
+        return `<span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg text-[11px] bg-white/15 dark:bg-black/10">${icons.image}<span>${escapeHtml(img.name || 'Image')}</span></span>`;
+      })
+      .join('');
+    parts.push(`<div class="flex flex-wrap gap-2">${imgHtml}</div>`);
+  }
+
+  if (auds.length > 0) {
+    const audHtml = auds
+      .map((aud) => {
+        if (aud.dataUrl) {
+          return `
+            <div class="flex items-center gap-2 px-2 py-1 rounded-xl bg-white/15 dark:bg-black/10">
+              <span class="shrink-0">${icons.audio}</span>
+              <audio controls src="${aud.dataUrl}" class="h-7 max-w-[200px]"></audio>
+            </div>`;
+        }
+        return `<span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg text-[11px] bg-white/15 dark:bg-black/10">${icons.audio}<span>${escapeHtml(aud.name || 'Audio')}</span></span>`;
+      })
+      .join('');
+    parts.push(`<div class="flex flex-wrap gap-2">${audHtml}</div>`);
+  }
+
+  if (parts.length === 0) return '';
+  return `<div class="flex flex-col gap-2 mb-2">${parts.join('')}</div>`;
 }
 
 function updateLoadedCtxIndicator() {
@@ -256,15 +616,29 @@ export function updateChatModelDropdown(models, runningNames = new Set(), runnin
     }
   }
 
+  modelModalitiesMap = new Map();
+  for (const m of models) {
+    if (m && m.name) {
+      modelModalitiesMap.set(m.name, {
+        vision: Boolean(m.modalities?.vision),
+        audio: Boolean(m.modalities?.audio)
+      });
+    }
+  }
+
   const optionsHtml = [
     '<option value="" disabled>Select a model to chat...</option>',
     ...models.map((m) => {
       const safeName = escapeHtml(m.name);
       const fmt = escapeHtml((m.details?.format || 'rkllm').toUpperCase());
+      const modTags = [];
+      if (m.modalities?.vision) modTags.push('Vision');
+      if (m.modalities?.audio) modTags.push('Audio');
+      const modSuffix = modTags.length ? ` · ${modTags.join('+')}` : '';
       const loadedCtx = runningModelContexts.get(m.name);
       const ctxTag = loadedCtx ? ` · ${loadedCtx >= 1024 && loadedCtx % 1024 === 0 ? `${loadedCtx / 1024}K` : loadedCtx} ctx` : '';
       const loadedTag = runningNames.has(m.name) ? ` · Loaded${ctxTag}` : '';
-      return `<option value="${safeName}">${safeName} (${fmt}${loadedTag})</option>`;
+      return `<option value="${safeName}">${safeName} (${fmt}${modSuffix}${loadedTag})</option>`;
     })
   ].join('');
 
@@ -282,6 +656,7 @@ export function updateChatModelDropdown(models, runningNames = new Set(), runnin
 
   updateLoadedCtxIndicator();
   updateContextMeter();
+  updateChatModalityUi();
 }
 
 export function selectChatModel(modelName) {
@@ -291,6 +666,7 @@ export function selectChatModel(modelName) {
   }
   updateLoadedCtxIndicator();
   updateContextMeter();
+  updateChatModalityUi();
   document.getElementById('chatInput')?.focus();
   showToast(`Model "${modelName}" selected`, 'info');
 }
@@ -401,6 +777,7 @@ function renderFullChatHistory() {
   chatHistory.forEach((msg, idx) => {
     appendChatMessageElement(msg.role, msg.content, {
       metrics: msg.metrics || null,
+      attachments: msg.attachments || null,
       historyIndex: idx,
       isLastAssistant: idx === lastAssistantIdx && !isGenerating
     });
@@ -409,7 +786,7 @@ function renderFullChatHistory() {
   scrollToBottomIfPinned(true);
 }
 
-function appendChatMessageElement(role, content, { isLoading = false, metrics = null, historyIndex = -1, isLastAssistant = false } = {}) {
+function appendChatMessageElement(role, content, { isLoading = false, metrics = null, attachments = null, historyIndex = -1, isLastAssistant = false } = {}) {
   const container = document.getElementById('chatMessages');
   if (!container) return null;
 
@@ -442,7 +819,9 @@ function appendChatMessageElement(role, content, { isLoading = false, metrics = 
         <span class="text-xs font-medium">Loading model / thinking... <span data-role="elapsed">0.0s</span></span>
       </div>`;
   } else {
-    bubble.innerHTML = renderMessageHtml(content) + (metrics ? buildMetricsHtml(metrics) : '');
+    const mediaHtml = buildMessageMediaHtml(attachments);
+    const bodyHtml = content ? renderMessageHtml(content) : '';
+    bubble.innerHTML = mediaHtml + bodyHtml + (metrics ? buildMetricsHtml(metrics) : '');
   }
 
   col.appendChild(bubble);
@@ -543,15 +922,26 @@ function autoResizeTextarea(el) {
   el.style.height = `${Math.min(el.scrollHeight, 160)}px`;
 }
 
-async function runGeneration(modelName, { userText = null, isRegenerate = false } = {}) {
+async function runGeneration(modelName, { userText = null, images = [], audios = [], attachments = null, isRegenerate = false } = {}) {
   if (isGenerating) return;
 
   const chatInput = document.getElementById('chatInput');
   let pushedUserTurn = false;
+  let restoredImages = [];
+  let restoredAudios = [];
 
   if (!isRegenerate) {
-    chatHistory.push({ role: 'user', content: userText });
+    restoredImages = [...pendingImages];
+    restoredAudios = [...pendingAudios];
+    const userTurn = { role: 'user', content: userText || '' };
+    if (images.length > 0) userTurn.images = images;
+    if (audios.length > 0) userTurn.audios = audios;
+    if (attachments) userTurn.attachments = attachments;
+    chatHistory.push(userTurn);
     pushedUserTurn = true;
+    pendingImages = [];
+    pendingAudios = [];
+    renderAttachmentTray();
     saveHistory();
     renderFullChatHistory();
     if (chatInput) {
@@ -584,7 +974,21 @@ async function runGeneration(modelName, { userText = null, isRegenerate = false 
   let finalMetrics = null;
   let succeeded = false;
 
-  const apiMessages = chatHistory.map(({ role, content }) => ({ role, content }));
+  const lastUserIdx = (() => {
+    for (let i = chatHistory.length - 1; i >= 0; i--) {
+      if (chatHistory[i].role === 'user') return i;
+    }
+    return -1;
+  })();
+
+  const apiMessages = chatHistory.map((m, idx) => {
+    const msg = { role: m.role, content: m.content };
+    if (idx === lastUserIdx) {
+      if (Array.isArray(m.images) && m.images.length > 0) msg.images = m.images;
+      if (Array.isArray(m.audios) && m.audios.length > 0) msg.audios = m.audios;
+    }
+    return msg;
+  });
   const payload = {
     model: modelName,
     messages: apiMessages,
@@ -620,6 +1024,9 @@ async function runGeneration(modelName, { userText = null, isRegenerate = false 
       updateAssistantError(assistantMsgId, errMsg);
       if (pushedUserTurn) {
         const failedTurn = chatHistory.pop();
+        pendingImages = restoredImages;
+        pendingAudios = restoredAudios;
+        renderAttachmentTray();
         saveHistory();
         if (chatInput && failedTurn) {
           chatInput.value = failedTurn.content;
@@ -740,6 +1147,9 @@ async function runGeneration(modelName, { userText = null, isRegenerate = false 
       updateAssistantError(assistantMsgId, `Connection error: ${err.message}`);
       if (pushedUserTurn) {
         const failedTurn = chatHistory.pop();
+        pendingImages = restoredImages;
+        pendingAudios = restoredAudios;
+        renderAttachmentTray();
         saveHistory();
         if (chatInput && failedTurn) {
           chatInput.value = failedTurn.content;
@@ -767,19 +1177,35 @@ async function handleChatSubmit(e) {
   if (e) e.preventDefault();
   if (isGenerating) return;
 
+  if (isRecording) {
+    stopMicRecording();
+    showToast('Recording stopped — review the clip and press Send', 'info');
+    return;
+  }
+
   const select = document.getElementById('chatModelSelect');
   const chatInput = document.getElementById('chatInput');
   const modelName = select?.value || '';
   const text = (chatInput?.value || '').trim();
+  const hasMedia = pendingImages.length > 0 || pendingAudios.length > 0;
 
   if (!modelName) {
     showToast('Please select a model to chat with', 'error');
     select?.focus();
     return;
   }
-  if (!text) return;
+  if (!text && !hasMedia) return;
 
-  await runGeneration(modelName, { userText: text });
+  const images = pendingImages.map((item) => item.base64);
+  const audios = pendingAudios.map((item) => item.base64);
+  const attachments = hasMedia
+    ? {
+        images: pendingImages.map(({ name, dataUrl }) => ({ name, dataUrl })),
+        audios: pendingAudios.map(({ name, dataUrl }) => ({ name, dataUrl }))
+      }
+    : null;
+
+  await runGeneration(modelName, { userText: text, images, audios, attachments });
 }
 
 async function handleRegenerate() {
@@ -806,8 +1232,14 @@ function clearChat() {
   if (isGenerating) {
     abortChatGeneration();
   }
+  if (isRecording) {
+    stopMicRecording();
+  }
   chatHistory = [];
+  pendingImages = [];
+  pendingAudios = [];
   lastContextState = { usedTokens: 0, maxContextLen: null, trimmedMessages: 0, truncated: false };
+  renderAttachmentTray();
   saveHistory();
   renderFullChatHistory();
   updateContextMeter();
@@ -968,8 +1400,74 @@ export function initChatPlayground({ onGenerationComplete } = {}) {
   document.getElementById('chatModelSelect')?.addEventListener('change', () => {
     updateLoadedCtxIndicator();
     updateContextMeter();
+    updateChatModalityUi();
   });
   document.getElementById('applyNumCtxBtn')?.addEventListener('click', handleApplyNumCtxReload);
+
+  // Multimodal attachment & recording controls
+  const imageInput = document.getElementById('chatImageInput');
+  const audioInput = document.getElementById('chatAudioInput');
+  const attachmentTray = document.getElementById('chatAttachmentTray');
+  const dropzone = document.getElementById('chatComposerDropzone');
+
+  document.getElementById('chatAttachImageBtn')?.addEventListener('click', () => imageInput?.click());
+  document.getElementById('chatAttachAudioBtn')?.addEventListener('click', () => audioInput?.click());
+  document.getElementById('chatRecordAudioBtn')?.addEventListener('click', toggleMicRecording);
+
+  imageInput?.addEventListener('change', async (e) => {
+    await addImageFiles(e.target.files);
+    e.target.value = '';
+  });
+
+  audioInput?.addEventListener('change', async (e) => {
+    await addAudioFiles(e.target.files);
+    e.target.value = '';
+  });
+
+  attachmentTray?.addEventListener('click', (e) => {
+    const btn = e.target.closest('button[data-action="remove-attachment"]');
+    if (!btn) return;
+    const { kind, id } = btn.dataset;
+    if (kind === 'image') {
+      pendingImages = pendingImages.filter((item) => item.id !== id);
+    } else if (kind === 'audio') {
+      pendingAudios = pendingAudios.filter((item) => item.id !== id);
+    }
+    renderAttachmentTray();
+  });
+
+  chatInput?.addEventListener('paste', async (e) => {
+    const items = Array.from(e.clipboardData?.items || []);
+    const imgFiles = [];
+    const audFiles = [];
+    for (const item of items) {
+      if (item.kind !== 'file') continue;
+      const file = item.getAsFile();
+      if (!file) continue;
+      if (file.type.startsWith('image/')) imgFiles.push(file);
+      else if (file.type.startsWith('audio/')) audFiles.push(file);
+    }
+    if (imgFiles.length > 0) await addImageFiles(imgFiles);
+    if (audFiles.length > 0) await addAudioFiles(audFiles);
+  });
+
+  if (dropzone) {
+    dropzone.addEventListener('dragover', (e) => {
+      e.preventDefault();
+      dropzone.classList.add('ring-2', 'ring-indigo-500/40');
+    });
+    dropzone.addEventListener('dragleave', () => {
+      dropzone.classList.remove('ring-2', 'ring-indigo-500/40');
+    });
+    dropzone.addEventListener('drop', async (e) => {
+      e.preventDefault();
+      dropzone.classList.remove('ring-2', 'ring-indigo-500/40');
+      const files = Array.from(e.dataTransfer?.files || []);
+      if (files.length === 0) return;
+      await addImageFiles(files);
+      await addAudioFiles(files);
+    });
+  }
 
   document.getElementById('chatParamsResetBtn')?.addEventListener('click', () => {
     chatParams = { ...DEFAULT_PARAMS };

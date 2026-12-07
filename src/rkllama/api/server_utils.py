@@ -75,6 +75,7 @@ class EndpointHandler:
         tools=None,
         enable_thinking=False,
         images=None,
+        audios=None,
         options=None,
         max_context_len=None,
         enable_prompt_cache=None,
@@ -127,6 +128,7 @@ class EndpointHandler:
             tools=tools,
             enable_thinking=enable_thinking,
             images=images,
+            audios=audios,
             max_context_len=max_context_len,
             requested_max_new_tokens=requested_max_new,
             strategy=strategy,
@@ -148,6 +150,7 @@ class EndpointHandler:
         tools=None,
         enable_thinking=False,
         images=None,
+        audios=None,
         options=None,
         max_context_len=None,
         enable_prompt_cache=None,
@@ -160,6 +163,7 @@ class EndpointHandler:
             tools=tools,
             enable_thinking=enable_thinking,
             images=images,
+            audios=audios,
             options=options,
             max_context_len=max_context_len,
             enable_prompt_cache=enable_prompt_cache,
@@ -527,7 +531,7 @@ class ChatEndpointHandler(EndpointHandler):
         return response
         
     @classmethod
-    def handle_request(cls, model_name, messages, system="", stream=True, format_spec=None, options=None, tools=None, enable_thinking=False, is_openai_request=False, images=None, max_context_len=None):
+    def handle_request(cls, model_name, messages, system="", stream=True, format_spec=None, options=None, tools=None, enable_thinking=False, is_openai_request=False, images=None, audios=None, max_context_len=None):
         """Process a chat request with proper format and context-budget handling"""
         
         original_system = variables.system
@@ -556,6 +560,7 @@ class ChatEndpointHandler(EndpointHandler):
                     tools=tools,
                     enable_thinking=enable_thinking,
                     images=images,
+                    audios=audios,
                     options=options,
                     max_context_len=resolved_ctx,
                 )
@@ -578,14 +583,15 @@ class ChatEndpointHandler(EndpointHandler):
                 "prompt_tokens_estimated": ctx.prompt_tokens,
             }
 
+            has_multimodal = bool(images or audios)
             # If Multimodal or native embedded-tokenizer request, pass formatted string; otherwise pass token IDs
-            if not images and not ctx.use_native_prompt:
+            if not has_multimodal and not ctx.use_native_prompt:
                 final_prompt = ctx.tokens
             else:
                 if DEBUG_MODE:
                     logger.debug(
                         "Passing text prompt directly (%s).",
-                        "multimodal" if images else "embedded .rkllm tokenizer",
+                        "multimodal" if has_multimodal else "embedded .rkllm tokenizer",
                     )
                 final_prompt = ctx.final_prompt
             
@@ -601,6 +607,7 @@ class ChatEndpointHandler(EndpointHandler):
                     prompt_cache_pair,
                     effective_options,
                     context_info=context_info,
+                    audios=audios,
                 )
                 if is_openai_request:
 
@@ -623,6 +630,7 @@ class ChatEndpointHandler(EndpointHandler):
                     prompt_cache_pair,
                     effective_options,
                     context_info=context_info,
+                    audios=audios,
                 )
                 
                 if is_openai_request and code == 200:
@@ -636,16 +644,18 @@ class ChatEndpointHandler(EndpointHandler):
             variables.system = original_system
             
     @classmethod
-    def handle_streaming(cls, model_name, final_prompt, format_spec, tools, enable_thinking, images=None, prompt_cache_file = None, options = None, context_info = None):
+    def handle_streaming(cls, model_name, final_prompt, format_spec, tools, enable_thinking, images=None, prompt_cache_file = None, options = None, context_info = None, audios = None):
         """Handle streaming chat response"""
 
         # Check if multimodal or text only
-        if not images:
+        if not images and not audios:
             # Send the task of inference to the model
             parent_pipe = variables.worker_manager_rkllm.inference(model_name, final_prompt, prompt_cache_file, options)
         else:
             # Send the task of multimodal inference to the model
-            parent_pipe = variables.worker_manager_rkllm.multimodal(model_name, final_prompt, images, prompt_cache_file, options)
+            parent_pipe = variables.worker_manager_rkllm.multimodal(
+                model_name, final_prompt, images=images, prompt_cache_file=prompt_cache_file, options=options, audios=audios
+            )
         
         # Get timeout
         timeout = int(rkllama.config.get("model", "max_seconds_waiting_worker_response"))
@@ -818,7 +828,7 @@ class ChatEndpointHandler(EndpointHandler):
     
 
     @classmethod
-    def handle_complete(cls, model_name, final_prompt, format_spec, tools, enable_thinking, images=None, prompt_cache_file = None, options = None, context_info = None):
+    def handle_complete(cls, model_name, final_prompt, format_spec, tools, enable_thinking, images=None, prompt_cache_file = None, options = None, context_info = None, audios = None):
         """Handle complete non-streaming chat response"""
         
         start_time = time.time()
@@ -833,12 +843,14 @@ class ChatEndpointHandler(EndpointHandler):
         complete_text = ""
     
         # Check if multimodal or text only
-        if not images:
+        if not images and not audios:
             # Send the task of inference to the model
             parent_pipe = variables.worker_manager_rkllm.inference(model_name, final_prompt, prompt_cache_file, options)
         else:
             # Send the task of multimodal inference to the model
-            parent_pipe = variables.worker_manager_rkllm.multimodal(model_name, final_prompt, images, prompt_cache_file, options)
+            parent_pipe = variables.worker_manager_rkllm.multimodal(
+                model_name, final_prompt, images=images, prompt_cache_file=prompt_cache_file, options=options, audios=audios
+            )
 
         # Get timeout
         timeout = int(rkllama.config.get("model", "max_seconds_waiting_worker_response"))
@@ -992,7 +1004,7 @@ class GenerateEndpointHandler(EndpointHandler):
         return response
     
     @classmethod
-    def handle_request(cls, model_name, prompt, system="", stream=True, format_spec=None, options=None, enable_thinking=False, is_openai_request=False, images=None, max_context_len=None):
+    def handle_request(cls, model_name, prompt, system="", stream=True, format_spec=None, options=None, enable_thinking=False, is_openai_request=False, images=None, audios=None, max_context_len=None):
         """Process a generate request with proper format and context-budget handling"""
         messages = [{"role": "user", "content": prompt}]
         
@@ -1022,6 +1034,7 @@ class GenerateEndpointHandler(EndpointHandler):
                     system=system,
                     enable_thinking=enable_thinking,
                     images=images,
+                    audios=audios,
                     options=options,
                     max_context_len=resolved_ctx,
                     enable_prompt_cache=False,
@@ -1044,13 +1057,14 @@ class GenerateEndpointHandler(EndpointHandler):
                 "prompt_tokens_estimated": ctx.prompt_tokens,
             }
 
-            if not images and not ctx.use_native_prompt:
+            has_multimodal = bool(images or audios)
+            if not has_multimodal and not ctx.use_native_prompt:
                 final_prompt = ctx.tokens
             else:
                 if DEBUG_MODE:
                     logger.debug(
                         "Passing text prompt directly (%s).",
-                        "multimodal" if images else "embedded .rkllm tokenizer",
+                        "multimodal" if has_multimodal else "embedded .rkllm tokenizer",
                     )
                 final_prompt = ctx.final_prompt
                 
@@ -1065,6 +1079,7 @@ class GenerateEndpointHandler(EndpointHandler):
                     None,
                     effective_options,
                     context_info=context_info,
+                    audios=audios,
                 )
                 if is_openai_request:
 
@@ -1086,6 +1101,7 @@ class GenerateEndpointHandler(EndpointHandler):
                     None,
                     effective_options,
                     context_info=context_info,
+                    audios=audios,
                 )
                 
                 if is_openai_request and code == 200:
@@ -1099,16 +1115,18 @@ class GenerateEndpointHandler(EndpointHandler):
             variables.system = original_system
     
     @classmethod
-    def handle_streaming(cls, model_name, final_prompt, format_spec, enable_thinking, images=None, prompt_cache_file = None, options = None, context_info = None):
+    def handle_streaming(cls, model_name, final_prompt, format_spec, enable_thinking, images=None, prompt_cache_file = None, options = None, context_info = None, audios = None):
         """Handle streaming generate response"""
 
         # Check if multimodal or text only
-        if not images:
+        if not images and not audios:
             # Send the task of inference to the model
             parent_pipe = variables.worker_manager_rkllm.inference(model_name, final_prompt, prompt_cache_file, options)
         else:
             # Send the task of multimodal inference to the model
-            parent_pipe = variables.worker_manager_rkllm.multimodal(model_name, final_prompt, images, prompt_cache_file, options)
+            parent_pipe = variables.worker_manager_rkllm.multimodal(
+                model_name, final_prompt, images=images, prompt_cache_file=prompt_cache_file, options=options, audios=audios
+            )
         
         # Get Timeout
         timeout = int(rkllama.config.get("model", "max_seconds_waiting_worker_response"))
@@ -1223,7 +1241,7 @@ class GenerateEndpointHandler(EndpointHandler):
         return Response(generate(), content_type='application/x-ndjson')
     
     @classmethod
-    def handle_complete(cls, model_name, final_prompt, format_spec, enable_thinking, images=None, prompt_cache_file = None, options = None, context_info = None):
+    def handle_complete(cls, model_name, final_prompt, format_spec, enable_thinking, images=None, prompt_cache_file = None, options = None, context_info = None, audios = None):
         """Handle complete generate response"""
 
         start_time = time.time()
@@ -1238,12 +1256,14 @@ class GenerateEndpointHandler(EndpointHandler):
         complete_text = ""
         
         # Check if multimodal or text only
-        if not images:
+        if not images and not audios:
             # Send the task of inference to the model
             parent_pipe = variables.worker_manager_rkllm.inference(model_name, final_prompt, prompt_cache_file, options)
         else:
             # Send the task of multimodal inference to the model
-            parent_pipe = variables.worker_manager_rkllm.multimodal(model_name, final_prompt, images, prompt_cache_file, options)
+            parent_pipe = variables.worker_manager_rkllm.multimodal(
+                model_name, final_prompt, images=images, prompt_cache_file=prompt_cache_file, options=options, audios=audios
+            )
         
         # Get timeout 
         timeout = int(rkllama.config.get("model", "max_seconds_waiting_worker_response"))

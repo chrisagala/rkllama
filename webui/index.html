@@ -331,18 +331,24 @@
                       <textarea id="uploadSystemPrompt" rows="2" placeholder="Optional default system prompt..." class="w-full bg-white dark:bg-zinc-900 border border-neutral-200 dark:border-neutral-800 rounded-lg px-2.5 py-1.5 text-xs text-neutral-900 dark:text-neutral-100 focus:outline-none focus:border-indigo-500"></textarea>
                     </div>
 
-                    <!-- Vision Modelfile Fields (shown when a .rknn file is selected) -->
+                    <!-- Multimodal RKNN Modelfile Fields (shown when a .rknn file is selected) -->
                     <div id="uploadVisionFields" class="hidden flex-col gap-2 pt-2 border-t border-neutral-200/60 dark:border-neutral-800/60">
-                      <div class="text-[11px] font-semibold text-indigo-600 dark:text-indigo-400 uppercase tracking-wider">Vision Encoder Parameters (.rknn)</div>
+                      <div class="text-[11px] font-semibold text-indigo-600 dark:text-indigo-400 uppercase tracking-wider">Multimodal Encoder Overrides (.rknn)</div>
+                      <div class="text-[11px] text-neutral-400 dark:text-neutral-500">Leave blank to auto-detect dimensions, token counts, and Gemma 4 / Qwen-VL tags from your .rknn files.</div>
                       <div class="grid grid-cols-3 gap-2">
-                        <input type="number" id="uploadImageWidth" placeholder="Width (392)" class="bg-white dark:bg-zinc-900 border border-neutral-200 dark:border-neutral-800 rounded-lg px-2 py-1.5 text-xs text-neutral-900 dark:text-neutral-100">
-                        <input type="number" id="uploadImageHeight" placeholder="Height (392)" class="bg-white dark:bg-zinc-900 border border-neutral-200 dark:border-neutral-800 rounded-lg px-2 py-1.5 text-xs text-neutral-900 dark:text-neutral-100">
-                        <input type="number" id="uploadNImageTokens" placeholder="Tokens (196)" class="bg-white dark:bg-zinc-900 border border-neutral-200 dark:border-neutral-800 rounded-lg px-2 py-1.5 text-xs text-neutral-900 dark:text-neutral-100">
+                        <input type="number" id="uploadImageWidth" placeholder="Width (auto)" class="bg-white dark:bg-zinc-900 border border-neutral-200 dark:border-neutral-800 rounded-lg px-2 py-1.5 text-xs text-neutral-900 dark:text-neutral-100">
+                        <input type="number" id="uploadImageHeight" placeholder="Height (auto)" class="bg-white dark:bg-zinc-900 border border-neutral-200 dark:border-neutral-800 rounded-lg px-2 py-1.5 text-xs text-neutral-900 dark:text-neutral-100">
+                        <input type="number" id="uploadNImageTokens" placeholder="Img Tokens (auto)" class="bg-white dark:bg-zinc-900 border border-neutral-200 dark:border-neutral-800 rounded-lg px-2 py-1.5 text-xs text-neutral-900 dark:text-neutral-100">
                       </div>
                       <div class="grid grid-cols-3 gap-2">
                         <input type="text" id="uploadImgStart" placeholder="IMG_START" class="bg-white dark:bg-zinc-900 border border-neutral-200 dark:border-neutral-800 rounded-lg px-2 py-1.5 text-xs text-neutral-900 dark:text-neutral-100 font-mono">
                         <input type="text" id="uploadImgEnd" placeholder="IMG_END" class="bg-white dark:bg-zinc-900 border border-neutral-200 dark:border-neutral-800 rounded-lg px-2 py-1.5 text-xs text-neutral-900 dark:text-neutral-100 font-mono">
                         <input type="text" id="uploadImgContent" placeholder="IMG_CONTENT" class="bg-white dark:bg-zinc-900 border border-neutral-200 dark:border-neutral-800 rounded-lg px-2 py-1.5 text-xs text-neutral-900 dark:text-neutral-100 font-mono">
+                      </div>
+                      <div class="grid grid-cols-3 gap-2">
+                        <input type="text" id="uploadAudioStart" placeholder="AUDIO_START" class="bg-white dark:bg-zinc-900 border border-neutral-200 dark:border-neutral-800 rounded-lg px-2 py-1.5 text-xs text-neutral-900 dark:text-neutral-100 font-mono">
+                        <input type="text" id="uploadAudioEnd" placeholder="AUDIO_END" class="bg-white dark:bg-zinc-900 border border-neutral-200 dark:border-neutral-800 rounded-lg px-2 py-1.5 text-xs text-neutral-900 dark:text-neutral-100 font-mono">
+                        <input type="text" id="uploadAudioContent" placeholder="AUDIO_CONTENT" class="bg-white dark:bg-zinc-900 border border-neutral-200 dark:border-neutral-800 rounded-lg px-2 py-1.5 text-xs text-neutral-900 dark:text-neutral-100 font-mono">
                       </div>
                     </div>
                   </div>
@@ -464,6 +470,7 @@
                 <select id="chatModelSelect" class="bg-neutral-50 dark:bg-zinc-950/50 border border-neutral-200 dark:border-neutral-800 rounded-xl px-3 py-1.5 text-xs text-neutral-900 dark:text-neutral-100 font-semibold focus:outline-none focus:border-indigo-500 dark:focus:border-indigo-400 max-w-xs w-full">
                   <option value="" disabled selected>Select a model to chat...</option>
                 </select>
+                <div id="chatModalityBadges" class="hidden items-center gap-1 shrink-0"></div>
               </div>
               <div class="flex items-center gap-1.5 flex-wrap">
                 <button type="button" id="chatSettingsToggleBtn" class="px-2.5 py-1.5 bg-neutral-50 dark:bg-zinc-950/40 hover:bg-neutral-100 dark:hover:bg-zinc-800 text-neutral-600 dark:text-neutral-400 rounded-xl text-xs font-semibold border border-neutral-200 dark:border-neutral-800 transition-colors flex items-center gap-1.5" title="Generation parameters">
@@ -572,8 +579,26 @@
             </button>
 
             <!-- Chat Input Area -->
-            <div class="p-4 border-t border-neutral-100 dark:border-zinc-800/70 bg-neutral-50/50 dark:bg-zinc-950/20">
-              <form class="flex items-end gap-3" id="chatForm">
+            <div id="chatComposerDropzone" class="p-4 border-t border-neutral-100 dark:border-zinc-800/70 bg-neutral-50/50 dark:bg-zinc-950/20 transition-colors">
+              <!-- Pending Multimodal Attachments Preview Tray -->
+              <div id="chatAttachmentTray" class="hidden flex-wrap items-center gap-2 mb-2.5"></div>
+
+              <form class="flex items-end gap-2" id="chatForm">
+                <input type="file" id="chatImageInput" accept="image/*" multiple class="sr-only">
+                <input type="file" id="chatAudioInput" accept="audio/*" multiple class="sr-only">
+
+                <div id="chatMediaControls" class="hidden items-center gap-1 shrink-0 pb-0.5">
+                  <button type="button" id="chatAttachImageBtn" class="hidden w-9 h-9 rounded-xl border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-zinc-900 hover:bg-neutral-100 dark:hover:bg-zinc-800 text-neutral-600 dark:text-neutral-300 items-center justify-center transition-colors active:scale-95" title="Attach image (or drag/paste)" aria-label="Attach image">
+                    <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="18" x="3" y="3" rx="2" ry="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21"/></svg>
+                  </button>
+                  <button type="button" id="chatAttachAudioBtn" class="hidden w-9 h-9 rounded-xl border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-zinc-900 hover:bg-neutral-100 dark:hover:bg-zinc-800 text-neutral-600 dark:text-neutral-300 items-center justify-center transition-colors active:scale-95" title="Attach audio file (.wav, .mp3, .ogg, .webm)" aria-label="Attach audio">
+                    <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>
+                  </button>
+                  <button type="button" id="chatRecordAudioBtn" class="hidden w-9 h-9 rounded-xl border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-zinc-900 hover:bg-neutral-100 dark:hover:bg-zinc-800 text-neutral-600 dark:text-neutral-300 items-center justify-center transition-colors active:scale-95" title="Record audio from microphone" aria-label="Record audio">
+                    <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" x2="12" y1="19" y2="22"/></svg>
+                  </button>
+                </div>
+
                 <textarea id="chatInput" placeholder="Send a message... (Enter to send, Shift+Enter for newline)" rows="1" class="flex-1 resize-none bg-white dark:bg-zinc-950 border border-neutral-200 dark:border-neutral-800 rounded-xl px-4 py-2.5 text-sm text-neutral-900 dark:text-neutral-100 placeholder-neutral-400 dark:placeholder-zinc-600 transition-all duration-200 focus:outline-none focus:border-indigo-500 dark:focus:border-indigo-400 focus:ring-2 focus:ring-indigo-500/10 max-h-40 overflow-y-auto"></textarea>
                 <div id="chatSubmitBtnContainer" class="flex shrink-0">
                   <button type="submit" class="px-4 py-2.5 bg-neutral-900 dark:bg-white hover:bg-neutral-800 dark:hover:bg-neutral-100 text-white dark:text-neutral-950 rounded-xl flex items-center justify-center transition-all duration-150 active:scale-95 shadow-sm font-semibold text-sm">

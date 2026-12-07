@@ -65,16 +65,32 @@ def sanitize_history(messages: List[Dict[str, Any]], strip_thinking: bool = True
     return sanitized
 
 
-def _add_image_tags(messages: List[Dict[str, Any]], num_images: int) -> List[Dict[str, Any]]:
-    if not num_images:
+def _add_media_tags(messages: List[Dict[str, Any]], num_images: int = 0, num_audios: int = 0) -> List[Dict[str, Any]]:
+    if not num_images and not num_audios:
         return messages
     result = [dict(m) for m in messages]
     for msg in reversed(result):
         if msg.get("role") == "user":
-            content = msg.get("content") or ""
-            msg["content"] = f"{'<image>' * num_images}{content}"
+            content = str(msg.get("content") or "")
+            prefix_parts = []
+            if num_images:
+                existing_img = content.count("<image>")
+                missing_img = max(0, int(num_images) - existing_img)
+                if missing_img > 0:
+                    prefix_parts.append("<image>" * missing_img)
+            if num_audios:
+                existing_aud = content.count("<audio>")
+                missing_aud = max(0, int(num_audios) - existing_aud)
+                if missing_aud > 0:
+                    prefix_parts.append("<audio>" * missing_aud)
+            if prefix_parts:
+                msg["content"] = "".join(prefix_parts) + content
             break
     return result
+
+
+def _add_image_tags(messages: List[Dict[str, Any]], num_images: int) -> List[Dict[str, Any]]:
+    return _add_media_tags(messages, num_images=num_images, num_audios=0)
 
 
 def _estimate_native_tokens(text: str) -> int:
@@ -88,6 +104,7 @@ def _format_native_prompt(
     messages: List[Dict[str, Any]],
     system: str = "",
     images: Any = None,
+    audios: Any = None,
 ) -> Tuple[int, str, List[Dict[str, Any]]]:
     """Format messages into a text prompt for librkllmrt's embedded tokenizer (RKLLM_INPUT_PROMPT)."""
     if system and not (messages and messages[0].get("role") == "system"):
@@ -95,8 +112,12 @@ def _format_native_prompt(
     else:
         prompt_messages = list(messages)
 
-    if images:
-        prompt_messages = _add_image_tags(prompt_messages, len(images))
+    if images or audios:
+        prompt_messages = _add_media_tags(
+            prompt_messages,
+            num_images=len(images) if images else 0,
+            num_audios=len(audios) if audios else 0,
+        )
 
     non_system = [m for m in prompt_messages if m.get("role") != "system"]
     system_parts = [str(m.get("content") or "") for m in prompt_messages if m.get("role") == "system" and m.get("content")]
@@ -126,10 +147,11 @@ def _format_and_tokenize(
     tools: Any = None,
     enable_thinking: bool = False,
     images: Any = None,
+    audios: Any = None,
 ) -> Tuple[List[int], int, str, List[Dict[str, Any]]]:
     if tokenizer is None:
         est_tokens, final_prompt, prompt_messages = _format_native_prompt(
-            messages, system=system, images=images
+            messages, system=system, images=images, audios=audios
         )
         return [], est_tokens, final_prompt, prompt_messages
 
@@ -141,8 +163,12 @@ def _format_and_tokenize(
     else:
         prompt_messages = list(messages)
 
-    if images:
-        prompt_messages = _add_image_tags(prompt_messages, len(images))
+    if images or audios:
+        prompt_messages = _add_media_tags(
+            prompt_messages,
+            num_images=len(images) if images else 0,
+            num_audios=len(audios) if audios else 0,
+        )
 
     final_prompt = tokenizer.apply_chat_template(
         prompt_messages,
@@ -269,6 +295,7 @@ def fit_messages_to_context(
     tools: Any = None,
     enable_thinking: bool = False,
     images: Any = None,
+    audios: Any = None,
     max_context_len: Optional[int] = None,
     requested_max_new_tokens: int = 2048,
     strategy: str = "trim",
@@ -287,7 +314,7 @@ def fit_messages_to_context(
 
     use_native_prompt = tokenizer is None
     tokens, token_count, final_prompt, prompt_messages = _format_and_tokenize(
-        tokenizer, sanitized, system=system, tools=tools, enable_thinking=enable_thinking, images=images
+        tokenizer, sanitized, system=system, tools=tools, enable_thinking=enable_thinking, images=images, audios=audios
     )
 
     if not max_context_len or max_context_len <= 0:
@@ -348,6 +375,7 @@ def fit_messages_to_context(
                         tools=tools,
                         enable_thinking=enable_thinking,
                         images=images,
+                        audios=audios,
                     )
                     if sub_count <= trim_budget:
                         best_pos = mid
@@ -371,6 +399,7 @@ def fit_messages_to_context(
                         tools=tools,
                         enable_thinking=enable_thinking,
                         images=images,
+                        audios=audios,
                     )
 
             # 2) If even the single remaining turn exceeds hard_budget, truncate the last user message text
@@ -397,6 +426,7 @@ def fit_messages_to_context(
                             tools=tools,
                             enable_thinking=enable_thinking,
                             images=images,
+                            audios=audios,
                         )
                         if t_count <= hard_budget:
                             best_trunc = (trial_msgs, t_tokens, t_count, t_prompt, t_prompt_msgs)

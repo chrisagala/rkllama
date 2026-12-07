@@ -623,34 +623,166 @@ def read_data_from_file(path: str) -> bytes:
 
 
 
-def get_encoder_model_path(model_name: str) -> Union[str, None]:
-    """
-    Get the path of the vision encoder model if exists.
-    
-    Args:
-        model_name: The name of the model directory
-    
-    Returns:
-        The path to the vision encoder model or None if not found
-    """
-    # Get the models directory
-    models_dir = rkllama.config.get_path("models")
-    model_path = os.path.join(models_dir, model_name)
-    
-    # check for the RKNN file
-    encoder_filename = None
-    if os.path.isdir(model_path):
-        for file in os.listdir(model_path):
-            if file.endswith(".rknn"):
-                size = os.path.getsize(os.path.join(model_path, file))
-                encoder_filename = file
-                break
-    
-    # Return the full path if found
-    if encoder_filename:
-        return os.path.join(model_path, encoder_filename)
-    else:
+_AUDIO_HINTS = ("audio", "speech", "whisper", "asr")
+_VISION_HINTS = ("vision", "visual", "img", "image", "vit", "siglip", "clip", "mmproj")
+
+
+def _strip_modelfile_quotes(value: Union[str, None]) -> str:
+    if value is None:
+        return ""
+    s = str(value).strip()
+    if len(s) >= 2 and ((s[0] == '"' and s[-1] == '"') or (s[0] == "'" and s[-1] == "'")):
+        return s[1:-1]
+    return s
+
+
+def _list_rknn_files(model_path: str) -> list:
+    if not os.path.isdir(model_path):
+        return []
+    try:
+        return sorted(
+            f for f in os.listdir(model_path)
+            if f.lower().endswith(".rknn") and os.path.isfile(os.path.join(model_path, f))
+        )
+    except OSError:
+        return []
+
+
+def get_vision_encoder_path(model_name: str, models_dir: Union[str, None] = None) -> Union[str, None]:
+    """Return the path to the vision encoder (.rknn) for a model, avoiding audio .rknn collisions."""
+    base_dir = models_dir or rkllama.config.get_path("models")
+    model_path = os.path.join(base_dir, model_name)
+    if not os.path.isdir(model_path):
         return None
+
+    # 1. Explicit Modelfile override: VISION_ENCODER="..."
+    explicit = _strip_modelfile_quotes(get_property_modelfile(model_name, "VISION_ENCODER", base_dir))
+    if explicit:
+        explicit_path = explicit if os.path.isabs(explicit) else os.path.join(model_path, explicit)
+        if os.path.isfile(explicit_path):
+            return explicit_path
+
+    rknn_files = _list_rknn_files(model_path)
+    if not rknn_files:
+        return None
+
+    # 2. Prefer files explicitly named as vision/image encoders (and not audio)
+    for fname in rknn_files:
+        lower = fname.lower()
+        if any(h in lower for h in _VISION_HINTS) and not any(h in lower for h in _AUDIO_HINTS):
+            return os.path.join(model_path, fname)
+
+    # 3. Fallback: first non-audio .rknn (backward-compatible with Qwen2-VL / MiniCPM-V)
+    for fname in rknn_files:
+        lower = fname.lower()
+        if not any(h in lower for h in _AUDIO_HINTS):
+            return os.path.join(model_path, fname)
+
+    return None
+
+
+def get_audio_encoder_path(model_name: str, models_dir: Union[str, None] = None) -> Union[str, None]:
+    """Return the path to the audio encoder (.rknn) for a model if present."""
+    base_dir = models_dir or rkllama.config.get_path("models")
+    model_path = os.path.join(base_dir, model_name)
+    if not os.path.isdir(model_path):
+        return None
+
+    # 1. Explicit Modelfile override: AUDIO_ENCODER="..."
+    explicit = _strip_modelfile_quotes(get_property_modelfile(model_name, "AUDIO_ENCODER", base_dir))
+    if explicit:
+        explicit_path = explicit if os.path.isabs(explicit) else os.path.join(model_path, explicit)
+        if os.path.isfile(explicit_path):
+            return explicit_path
+
+    # 2. Match filenames indicating an audio encoder
+    for fname in _list_rknn_files(model_path):
+        lower = fname.lower()
+        if any(h in lower for h in _AUDIO_HINTS):
+            return os.path.join(model_path, fname)
+
+    return None
+
+
+def get_encoder_model_path(model_name: str) -> Union[str, None]:
+    """Get the path of the vision encoder model if it exists (backward-compatible alias)."""
+    return get_vision_encoder_path(model_name)
+
+
+def get_model_modalities(model_name: str, models_dir: Union[str, None] = None) -> dict:
+    """Detect supported multimodal capabilities (vision, audio) for a model directory."""
+    base_dir = models_dir or rkllama.config.get_path("models")
+    model_path = os.path.join(base_dir, model_name)
+    has_vision = get_vision_encoder_path(model_name, base_dir) is not None
+    has_audio = get_audio_encoder_path(model_name, base_dir) is not None
+
+    # Also detect GGUF mmproj vision projectors
+    if not has_vision and os.path.isdir(model_path):
+        try:
+            for fname in os.listdir(model_path):
+                lower = fname.lower()
+                if lower.endswith(".gguf") and "mmproj" in lower:
+                    has_vision = True
+                    break
+        except OSError:
+            pass
+
+    return {"vision": has_vision, "audio": has_audio}
+
+
+def _is_gemma4_multimodal_model(model_name: str, options: dict = None, models_dir: Union[str, None] = None) -> bool:
+    """Heuristic to detect Gemma 4 / MedGemma 2 multimodal models."""
+    base_dir = models_dir or rkllama.config.get_path("models")
+    opts = options or {}
+    haystack = " ".join(
+        str(x or "")
+        for x in (
+            model_name,
+            opts.get("from"),
+            opts.get("huggingface_path"),
+            get_property_modelfile(model_name, "FROM", base_dir),
+            get_property_modelfile(model_name, "HUGGINGFACE_PATH", base_dir),
+        )
+    ).lower()
+
+    if any(k in haystack for k in ("gemma-4", "gemma4", "gemma_4", "medgemma-2", "medgemma2", "medgemma_2")):
+        return True
+
+    # Check local tokenizer_config.json for Gemma 4 special tokens (<|image>, <|audio>)
+    tok_cfg = os.path.join(base_dir, model_name, "tokenizer", "tokenizer_config.json")
+    if os.path.isfile(tok_cfg):
+        try:
+            with open(tok_cfg, "r", encoding="utf-8") as f:
+                content = f.read(65536)
+            if "<|image>" in content or "<|audio>" in content:
+                return True
+        except OSError:
+            pass
+
+    return False
+
+
+def resolve_multimodal_tags(model_name: str, options: dict = None, models_dir: Union[str, None] = None) -> dict:
+    """Resolve image/audio start, end, and content tags from Modelfile/options or model-family defaults."""
+    opts = options or {}
+    is_gemma4 = _is_gemma4_multimodal_model(model_name, opts, models_dir)
+
+    defaults = {
+        "img_start": "<|image>" if is_gemma4 else "<|vision_start|>",
+        "img_end": "<image|>" if is_gemma4 else "<|vision_end|>",
+        "img_content": "<|image|>" if is_gemma4 else "<|image_pad|>",
+        "audio_start": "<|audio>",
+        "audio_end": "<audio|>",
+        "audio_content": "<|audio|>",
+    }
+
+    resolved = {}
+    for key, default_val in defaults.items():
+        if key in opts and opts[key] is not None:
+            resolved[key] = _strip_modelfile_quotes(opts[key])
+        else:
+            resolved[key] = default_val
+    return resolved
 
 
 

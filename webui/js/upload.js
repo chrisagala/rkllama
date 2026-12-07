@@ -464,7 +464,10 @@ async function handleUploadSubmit(e) {
     ['uploadNImageTokens', 'n_image_tokens'],
     ['uploadImgStart', 'img_start'],
     ['uploadImgEnd', 'img_end'],
-    ['uploadImgContent', 'img_content']
+    ['uploadImgContent', 'img_content'],
+    ['uploadAudioStart', 'audio_start'],
+    ['uploadAudioEnd', 'audio_end'],
+    ['uploadAudioContent', 'audio_content']
   ];
   for (const [id, key] of visionMap) {
     const val = document.getElementById(id)?.value?.trim();

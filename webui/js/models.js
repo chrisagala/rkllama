@@ -258,6 +258,8 @@ function renderAllModels() {
     const isGguf = format === 'GGUF';
     const paramSize = escapeHtml(m.details?.parameter_size || '?');
     const quant = escapeHtml(m.details?.quantization_level || '?');
+    const hasVision = Boolean(m.modalities?.vision);
+    const hasAudio = Boolean(m.modalities?.audio);
 
     return `
       <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-4 bg-neutral-50 dark:bg-zinc-950/40 border border-neutral-200/70 dark:border-neutral-800/70 rounded-xl transition-all duration-200 hover:border-indigo-500/40 dark:hover:border-indigo-400/30">
@@ -278,6 +280,8 @@ function renderAllModels() {
               <span class="inline-flex items-center gap-1 text-[10px] px-2 py-0.5 rounded bg-white dark:bg-zinc-900 text-neutral-600 dark:text-neutral-400 border border-neutral-200/70 dark:border-neutral-800/70 font-medium">${icons.wrench} ${paramSize}</span>
               <span class="inline-flex items-center gap-1 text-[10px] px-2 py-0.5 rounded bg-white dark:bg-zinc-900 text-neutral-600 dark:text-neutral-400 border border-neutral-200/70 dark:border-neutral-800/70 font-medium">${icons.cpu} ${quant}</span>
               <span class="inline-flex items-center text-[10px] px-2 py-0.5 rounded bg-white dark:bg-zinc-900 text-neutral-600 dark:text-neutral-400 border border-neutral-200/70 dark:border-neutral-800/70 font-semibold">${escapeHtml(format)}</span>
+              ${hasVision ? `<span class="inline-flex items-center gap-1 text-[10px] px-2 py-0.5 rounded bg-indigo-50/80 dark:bg-indigo-950/40 text-indigo-700 dark:text-indigo-300 border border-indigo-200/70 dark:border-indigo-900/50 font-semibold">Vision</span>` : ''}
+              ${hasAudio ? `<span class="inline-flex items-center gap-1 text-[10px] px-2 py-0.5 rounded bg-emerald-50/80 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 border border-emerald-200/70 dark:border-emerald-900/50 font-semibold">Audio</span>` : ''}
             </div>
           </div>
         </div>
@@ -396,12 +400,17 @@ async function handleInspectModel(name) {
     const localModel = allModelsCache.find((m) => m.name === name);
     const sizeText = localModel ? formatBytes(localModel.size) : '—';
 
+    const modalitiesList = ['Text'];
+    if (data.modalities?.vision) modalitiesList.push('Vision');
+    if (data.modalities?.audio) modalitiesList.push('Audio');
+
     const metaItems = [
       ['Format', details.format || 'rkllm'],
       ['Family', details.family || '—'],
       ['Parameters', details.parameter_size || '—'],
       ['Quantization', details.quantization_level || '—'],
       ['Tokenizer', data.tokenizer_source || details.tokenizer_source || '—'],
+      ['Modalities', modalitiesList.join(' + ')],
       ['File Size', sizeText],
       ['License', data.license ? data.license.slice(0, 60) : '—']
     ];

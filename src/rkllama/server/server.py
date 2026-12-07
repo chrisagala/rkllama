@@ -21,6 +21,16 @@ from rkllama.api.model_utils import (
     get_property_modelfile, get_model_full_options, find_rkllm_model_name, is_rkllm_model, is_gguf_model, get_gguf_model_path
 )
 from rkllama.api.worker import WorkerManager
+from rkllama.api.server_utils import EndpointHandler
+from rkllama.api.upload_utils import (
+    UploadError,
+    cancel_upload_session,
+    complete_upload_session,
+    get_upload_session,
+    init_upload_session,
+    list_upload_sessions,
+    write_upload_chunk,
+)
 
 # Import the config module
 import rkllama.config
@@ -62,40 +72,79 @@ def print_color(message, color):
 variables.worker_manager_rkllm = WorkerManager()
 
 
-def create_modelfile(huggingface_path, From, system="", model_name=None):
-    struct_modelfile = f"""
-FROM="{From}"
-
-HUGGINGFACE_PATH="{huggingface_path}"
-
-SYSTEM="{system}"
-
-TEMPERATURE={rkllama.config.get("model", "default_temperature")}
-
-ENABLE_THINKING={rkllama.config.get("model", "default_enable_thinking")}
-
-NUM_CTX={rkllama.config.get("model", "default_num_ctx")}
-
-MAX_NEW_TOKENS={rkllama.config.get("model", "default_max_new_tokens")}
-
-TOP_K={rkllama.config.get("model", "default_top_k")}
-
-TOP_P={rkllama.config.get("model", "default_top_p")}
-
-REPEAT_PENALTY={rkllama.config.get("model", "default_repeat_penalty")}
-
-FREQUENCY_PENALTY={rkllama.config.get("model", "default_frequency_penalty")}
-
-PRESENCE_PENALTY={rkllama.config.get("model", "default_presence_penalty")}
-
-MIROSTAT={rkllama.config.get("model", "default_mirostat")}
-
-MIROSTAT_TAU={rkllama.config.get("model", "default_mirostat_tau")}
-
-MIROSTAT_ETA={rkllama.config.get("model", "default_mirostat_eta")}
+def _escape_modelfile_value(value):
+    if value is None:
+        return ""
+    return str(value).replace("\\", "\\\\").replace('"', '\\"').replace("\r", "").replace("\n", "\\n")
 
 
-"""
+def create_modelfile(huggingface_path="", From="", system="", model_name=None, overrides=None):
+    opts = dict(overrides or {})
+
+    def _opt(key, config_key):
+        val = opts.get(key)
+        if val is not None and str(val).strip() != "":
+            return val
+        return rkllama.config.get("model", config_key)
+
+    lines = [
+        "",
+        f'FROM="{_escape_modelfile_value(From)}"',
+        "",
+        f'HUGGINGFACE_PATH="{_escape_modelfile_value(huggingface_path)}"',
+        "",
+        f'SYSTEM="{_escape_modelfile_value(system)}"',
+        "",
+        f'TEMPERATURE={_opt("temperature", "default_temperature")}',
+        "",
+        f'ENABLE_THINKING={_opt("enable_thinking", "default_enable_thinking")}',
+        "",
+        f'NUM_CTX={_opt("num_ctx", "default_num_ctx")}',
+        "",
+        f'MAX_NEW_TOKENS={_opt("max_new_tokens", "default_max_new_tokens")}',
+        "",
+        f'TOP_K={_opt("top_k", "default_top_k")}',
+        "",
+        f'TOP_P={_opt("top_p", "default_top_p")}',
+        "",
+        f'REPEAT_PENALTY={_opt("repeat_penalty", "default_repeat_penalty")}',
+        "",
+        f'FREQUENCY_PENALTY={_opt("frequency_penalty", "default_frequency_penalty")}',
+        "",
+        f'PRESENCE_PENALTY={_opt("presence_penalty", "default_presence_penalty")}',
+        "",
+        f'MIROSTAT={_opt("mirostat", "default_mirostat")}',
+        "",
+        f'MIROSTAT_TAU={_opt("mirostat_tau", "default_mirostat_tau")}',
+        "",
+        f'MIROSTAT_ETA={_opt("mirostat_eta", "default_mirostat_eta")}',
+    ]
+
+    # Optional native template & multimodal vision parameters
+    optional_string_keys = [
+        ("system_prompt", "SYSTEM_PROMPT"),
+        ("prompt_prefix", "PROMPT_PREFIX"),
+        ("prompt_postfix", "PROMPT_POSTFIX"),
+        ("img_start", "IMG_START"),
+        ("img_end", "IMG_END"),
+        ("img_content", "IMG_CONTENT"),
+    ]
+    optional_scalar_keys = [
+        ("image_width", "IMAGE_WIDTH"),
+        ("image_height", "IMAGE_HEIGHT"),
+        ("n_image_tokens", "N_IMAGE_TOKENS"),
+    ]
+    for opt_key, mf_key in optional_string_keys:
+        val = opts.get(opt_key)
+        if val is not None and str(val) != "":
+            lines.extend(["", f'{mf_key}="{_escape_modelfile_value(val)}"'])
+    for opt_key, mf_key in optional_scalar_keys:
+        val = opts.get(opt_key)
+        if val is not None and str(val).strip() != "":
+            lines.extend(["", f"{mf_key}={val}"])
+
+    lines.extend(["", ""])
+    struct_modelfile = "\n".join(lines)
 
     # Use config for models path
     path = os.path.join(rkllama.config.get_path("models"), model_name)
@@ -105,7 +154,7 @@ MIROSTAT_ETA={rkllama.config.get("model", "default_mirostat_eta")}
         os.makedirs(path)
 
     # Create the Modelfile and write the content
-    with open(os.path.join(path, "Modelfile"), "w") as f:
+    with open(os.path.join(path, "Modelfile"), "w", encoding="utf-8") as f:
         f.write(struct_modelfile)
 
 
@@ -138,19 +187,21 @@ def load_model(model_name, huggingface_path=None, system="", From=None, request_
         load_dotenv(os.path.join(model_dir, "Modelfile"), override=True)
         
         from_value = os.getenv("FROM")
-        huggingface_path = os.getenv("HUGGINGFACE_PATH")
+        huggingface_path = (os.getenv("HUGGINGFACE_PATH") or "").strip()
         
         # View config Vars
-        print_color(f"FROM: {from_value}\nHuggingFace Path: {huggingface_path}", "green")
+        print_color(f"FROM: {from_value}\nHuggingFace Path: {huggingface_path or '(none - local/embedded tokenizer)'}", "green")
         
-        if not from_value or not huggingface_path:
-            return None, "FROM or HUGGINGFACE_PATH not defined in Modelfile."
+        if not from_value:
+            return None, "FROM not defined in Modelfile."
 
-        # Change value of model_id with huggingface_path
-        variables.model_id = huggingface_path
+        # Change value of model_id with huggingface_path (or model_name if offline/embedded)
+        variables.model_id = huggingface_path or model_name
 
         # Construct the rkllm model path
         model_path = os.path.join(model_dir, from_value)
+        if not os.path.isfile(model_path):
+            return None, f"Model weight file '{from_value}' not found in '{model_name}' directory."
 
     elif is_gguf_model(model_name):
         # Construct the GGUF  model path
@@ -205,6 +256,8 @@ def list_models():
     
     model_dirs = []
     for subdir in os.listdir(models_dir):
+        if subdir.startswith("."):
+            continue
         subdir_path = os.path.join(models_dir, subdir)
         if os.path.isdir(subdir_path):
             for file in os.listdir(subdir_path):
@@ -245,6 +298,7 @@ def rm_model():
         if DEBUG_MODE:
             logger.debug(f"Deleting model directory: {model_path}")
         shutil.rmtree(model_path)
+        EndpointHandler.invalidate_tokenizer_cache(model_name)
         
         return jsonify({"message": f"The model has been successfully deleted!"}), 200
     except Exception as e:
@@ -363,6 +417,8 @@ def _discover_resumable_downloads():
         return
 
     for entry in subdirs:
+        if entry.startswith("."):
+            continue
         subdir_path = os.path.join(models_dir, entry)
         if not os.path.isdir(subdir_path):
             continue
@@ -917,6 +973,257 @@ def pull_cancel():
     return jsonify({"status": "cancelled", "model": model_name}), 200
 
 
+# ── Custom Model Upload Routes (Chunked Resumable + Single-Request Multipart) ──
+
+_UPLOAD_MODELFILE_OPTION_KEYS = (
+    "system",
+    "num_ctx",
+    "temperature",
+    "max_new_tokens",
+    "enable_thinking",
+    "top_k",
+    "top_p",
+    "repeat_penalty",
+    "frequency_penalty",
+    "presence_penalty",
+    "mirostat",
+    "mirostat_tau",
+    "mirostat_eta",
+    "system_prompt",
+    "prompt_prefix",
+    "prompt_postfix",
+    "image_width",
+    "image_height",
+    "n_image_tokens",
+    "img_start",
+    "img_end",
+    "img_content",
+)
+
+
+def _extract_upload_modelfile_options(source):
+    opts = {}
+    if not isinstance(source, dict):
+        return opts
+    for key in _UPLOAD_MODELFILE_OPTION_KEYS:
+        val = source.get(key)
+        if val is not None and str(val).strip() != "":
+            opts[key] = val
+    return opts
+
+
+def _unload_if_loaded_for_upload(model_name):
+    if variables.worker_manager_rkllm.exists_model_loaded(model_name):
+        unload_model(model_name)
+
+
+@app.route('/api/upload/init', methods=['POST'])
+def upload_init_route():
+    data = request.get_json(force=True, silent=True)
+    if not isinstance(data, dict):
+        return jsonify({"error": "Invalid JSON payload."}), 400
+
+    models_dir = rkllama.config.get_path("models")
+    files = data.get("files") or []
+    raw_name = data.get("model_name") if "model_name" in data else data.get("name")
+    if raw_name is None:
+        model_name = ""
+        if isinstance(files, list):
+            weight_item = next((f for f in files if isinstance(f, dict) and f.get("role") == "weight"), None)
+            if weight_item and weight_item.get("filename"):
+                model_name = os.path.splitext(os.path.basename(weight_item["filename"]))[0]
+    else:
+        model_name = str(raw_name).strip()
+
+    mf_opts = _extract_upload_modelfile_options(data.get("modelfile_options") or data)
+    overwrite_raw = data.get("overwrite", False)
+    overwrite = overwrite_raw if isinstance(overwrite_raw, bool) else bool(strtobool(str(overwrite_raw)))
+
+    try:
+        session = init_upload_session(
+            models_dir=models_dir,
+            model_name=model_name,
+            files=files,
+            huggingface_path=data.get("huggingface_path", ""),
+            copy_tokenizer_from=data.get("copy_tokenizer_from", ""),
+            overwrite=overwrite,
+            modelfile_options=mf_opts,
+            chunk_size=data.get("chunk_size") or 16 * 1024 * 1024,
+        )
+        return jsonify(session), 201
+    except UploadError as exc:
+        return jsonify({"error": str(exc)}), exc.status_code
+    except Exception as exc:
+        logger.exception("Unexpected error initializing upload session")
+        return jsonify({"error": f"Failed to initialize upload: {exc}"}), 500
+
+
+@app.route('/api/upload/<upload_id>/chunk', methods=['PUT'])
+def upload_chunk_route(upload_id):
+    file_id = request.args.get("file") or request.args.get("file_id")
+    offset = request.args.get("offset", "0")
+    if not file_id:
+        return jsonify({"error": "Missing 'file' query parameter."}), 400
+
+    models_dir = rkllama.config.get_path("models")
+    try:
+        result = write_upload_chunk(
+            models_dir=models_dir,
+            upload_id=upload_id,
+            file_id=file_id,
+            offset=offset,
+            stream=request.stream,
+            content_length=request.content_length,
+        )
+        return jsonify(result), 200
+    except UploadError as exc:
+        return jsonify({"error": str(exc)}), exc.status_code
+    except Exception as exc:
+        logger.exception("Unexpected error writing upload chunk for %s", upload_id)
+        return jsonify({"error": f"Failed to write chunk: {exc}"}), 500
+
+
+@app.route('/api/upload/<upload_id>/complete', methods=['POST'])
+def upload_complete_route(upload_id):
+    models_dir = rkllama.config.get_path("models")
+    try:
+        result = complete_upload_session(
+            models_dir=models_dir,
+            upload_id=upload_id,
+            unload_fn=_unload_if_loaded_for_upload,
+            invalidate_cache_fn=EndpointHandler.invalidate_tokenizer_cache,
+            create_modelfile_fn=create_modelfile,
+        )
+        return jsonify(result), 200
+    except UploadError as exc:
+        return jsonify({"error": str(exc)}), exc.status_code
+    except Exception as exc:
+        logger.exception("Unexpected error completing upload %s", upload_id)
+        return jsonify({"error": f"Failed to finalize upload: {exc}"}), 500
+
+
+@app.route('/api/upload/<upload_id>', methods=['GET'])
+def upload_status_route(upload_id):
+    models_dir = rkllama.config.get_path("models")
+    try:
+        session = get_upload_session(models_dir, upload_id)
+        return jsonify(session), 200
+    except UploadError as exc:
+        return jsonify({"error": str(exc)}), exc.status_code
+
+
+@app.route('/api/upload/sessions', methods=['GET'])
+def upload_sessions_route():
+    models_dir = rkllama.config.get_path("models")
+    return jsonify({"sessions": list_upload_sessions(models_dir)}), 200
+
+
+@app.route('/api/upload/<upload_id>', methods=['DELETE'])
+def upload_cancel_route(upload_id):
+    models_dir = rkllama.config.get_path("models")
+    try:
+        result = cancel_upload_session(models_dir, upload_id)
+        return jsonify(result), 200
+    except UploadError as exc:
+        return jsonify({"error": str(exc)}), exc.status_code
+
+
+@app.route('/api/upload', methods=['POST'])
+def upload_simple_route():
+    """Single-request multipart/form-data model upload endpoint (curl-friendly)."""
+    models_dir = rkllama.config.get_path("models")
+
+    primary_storage = request.files.get("model_file") or request.files.get("file")
+    if primary_storage is None or not primary_storage.filename:
+        return jsonify({"error": "Missing required 'model_file' (.rkllm or .gguf) upload."}), 400
+
+    staged_inputs = []
+
+    def _measure_and_add(storage, role):
+        if storage is None or not storage.filename:
+            return
+        fname = os.path.basename(storage.filename)
+        storage.stream.seek(0, os.SEEK_END)
+        fsize = storage.stream.tell()
+        storage.stream.seek(0)
+        staged_inputs.append((role, fname, fsize, storage.stream))
+
+    _measure_and_add(primary_storage, "weight")
+    for enc in request.files.getlist("rknn_file") + request.files.getlist("encoder_file"):
+        _measure_and_add(enc, "encoder")
+    for comp in request.files.getlist("companion_files") + request.files.getlist("companion_file"):
+        _measure_and_add(comp, "companion")
+    for tok in request.files.getlist("tokenizer_files") + request.files.getlist("tokenizer_file"):
+        _measure_and_add(tok, "tokenizer")
+    mf_storage = request.files.get("modelfile")
+    if mf_storage and mf_storage.filename:
+        _measure_and_add(mf_storage, "modelfile")
+
+    model_name = (request.form.get("model_name") or request.form.get("name") or "").strip()
+    if not model_name:
+        model_name = os.path.splitext(os.path.basename(primary_storage.filename))[0]
+
+    overwrite_val = request.form.get("overwrite", "false")
+    try:
+        overwrite = bool(strtobool(str(overwrite_val)))
+    except ValueError:
+        overwrite = False
+
+    mf_opts = _extract_upload_modelfile_options(dict(request.form))
+    file_descriptors = [
+        {"role": role, "filename": fname, "size": fsize}
+        for role, fname, fsize, _ in staged_inputs
+    ]
+
+    upload_id = None
+    try:
+        session = init_upload_session(
+            models_dir=models_dir,
+            model_name=model_name,
+            files=file_descriptors,
+            huggingface_path=request.form.get("huggingface_path", ""),
+            copy_tokenizer_from=request.form.get("copy_tokenizer_from", ""),
+            overwrite=overwrite,
+            modelfile_options=mf_opts,
+        )
+        upload_id = session["upload_id"]
+        for role, fname, fsize, fstream in staged_inputs:
+            fid = f"{role}:{fname}"
+            if role == "companion" and fname.lower() == "config.ini":
+                fid = "companion:config.ini"
+            write_upload_chunk(
+                models_dir=models_dir,
+                upload_id=upload_id,
+                file_id=fid,
+                offset=0,
+                stream=fstream,
+                content_length=fsize,
+            )
+        result = complete_upload_session(
+            models_dir=models_dir,
+            upload_id=upload_id,
+            unload_fn=_unload_if_loaded_for_upload,
+            invalidate_cache_fn=EndpointHandler.invalidate_tokenizer_cache,
+            create_modelfile_fn=create_modelfile,
+        )
+        return jsonify(result), 200
+    except UploadError as exc:
+        if upload_id:
+            try:
+                cancel_upload_session(models_dir, upload_id)
+            except Exception:
+                pass
+        return jsonify({"error": str(exc)}), exc.status_code
+    except Exception as exc:
+        if upload_id:
+            try:
+                cancel_upload_session(models_dir, upload_id)
+            except Exception:
+                pass
+        logger.exception("Unexpected error during multipart model upload")
+        return jsonify({"error": f"Upload failed: {exc}"}), 500
+
+
 # Route for loading a model into the NPU
 @app.route('/load_model', methods=['POST'])
 def load_model_route():
@@ -1109,6 +1416,8 @@ def list_openai_models():
     # Loop over the available models 
     models = []
     for subdir in os.listdir(models_dir):
+        if subdir.startswith("."):
+            continue
         subdir_path = os.path.join(models_dir, subdir)
         if os.path.isdir(subdir_path):
             for file in os.listdir(subdir_path):
@@ -1139,6 +1448,8 @@ def list_openai_model(model_name):
 
     # Loop over the available models to search for the required one
     for subdir in os.listdir(models_dir):
+        if subdir.startswith("."):
+            continue
         subdir_path = os.path.join(models_dir, subdir)
         if os.path.isdir(subdir_path):
             for file in os.listdir(subdir_path):
@@ -1168,6 +1479,8 @@ def list_ollama_models():
 
     models = []
     for subdir in os.listdir(models_dir):
+        if subdir.startswith("."):
+            continue
         subdir_path = os.path.join(models_dir, subdir)
         if os.path.isdir(subdir_path):
             for file in os.listdir(subdir_path):
@@ -1216,10 +1529,11 @@ def show_model_info():
         return jsonify({"error": "Missing model name"}), 400
     
     model_dir = os.path.join(rkllama.config.get_path("models"), model_name)
-    model_rkllm = find_rkllm_model_name(model_dir)
 
     if not os.path.exists(model_dir):
         return jsonify({"error": f"Model '{model_name}' not found"}), 404
+
+    model_rkllm = find_rkllm_model_name(model_dir)
 
     # Read modelfile content if available
     modelfile_path = os.path.join(model_dir, "Modelfile")
@@ -1275,7 +1589,7 @@ def show_model_info():
     size = os.path.getsize(file_path)
     
     # Extract model details
-    model_details = extract_model_details(model_rkllm)
+    model_details = extract_model_details(model_rkllm or model_file)
     parameter_size = model_details.get("parameter_size", "Unknown")
     quantization_level = model_details.get("quantization_level", "Unknown")
     
@@ -1551,6 +1865,16 @@ def show_model_info():
     if family in ["qwen2", "phi", "llama3", "mistral"]:
         capabilities.append("tools")
 	
+    model_format = "rkllm" if model_file.endswith(".rkllm") else "gguf"
+    if model_format == "gguf":
+        tokenizer_source = "embedded"
+    elif EndpointHandler.has_local_tokenizer(model_name, rkllama.config.get_path("models")):
+        tokenizer_source = "local"
+    elif huggingface_path:
+        tokenizer_source = "huggingface"
+    else:
+        tokenizer_source = "embedded"
+
     # Prepare response with enhanced metadata
     response = {
         "license": license_text or "Unknown",
@@ -1559,13 +1883,15 @@ def show_model_info():
         "template": template,
         "system": system_prompt,
         "name": model_name,
+        "tokenizer_source": tokenizer_source,
         "details": {
             "parent_model": huggingface_path or "",
-            "format": "rkllm",
+            "format": model_format,
             "family": family,
             "families": families,
             "parameter_size": parameter_size,
-            "quantization_level": quantization_level
+            "quantization_level": quantization_level,
+            "tokenizer_source": tokenizer_source,
         },
         "model_info": model_info,
         "size": size,
@@ -1673,6 +1999,7 @@ def delete_model_ollama():
         if DEBUG_MODE:
             logger.debug(f"Deleting model directory: {model_path}")
         shutil.rmtree(model_path)
+        EndpointHandler.invalidate_tokenizer_cache(model_name)
         
         return jsonify({"message": f"The model has been successfully deleted!"}), 200
     except Exception as e:
@@ -2546,7 +2873,10 @@ def main():
         models_dir = rkllama.config.get_path("models")
         if os.path.exists(models_dir):
             try:
-                subdirs = [d for d in os.listdir(models_dir) if os.path.isdir(os.path.join(models_dir, d))]
+                subdirs = [
+                    d for d in os.listdir(models_dir)
+                    if not d.startswith(".") and os.path.isdir(os.path.join(models_dir, d))
+                ]
                 for subdir in sorted(subdirs):
                     subdir_path = os.path.join(models_dir, subdir)
                     if any(f.endswith(".rkllm") or f.endswith(".gguf") for f in os.listdir(subdir_path)):

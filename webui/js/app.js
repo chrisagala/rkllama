@@ -1,6 +1,7 @@
 import { toggleTheme, initModals } from './ui.js';
 import { startTelemetryPolling, initApiSettingsPopover } from './telemetry.js';
 import { initModelsManager, refreshAll } from './models.js';
+import { initModelUploader, updateUploadExistingModels } from './upload.js';
 import {
   initChatPlayground,
   updateChatModelDropdown,
@@ -70,7 +71,13 @@ function bootstrap() {
     },
     onModelsUpdated: (models, runningNames, runningModels) => {
       updateChatModelDropdown(models, runningNames, runningModels);
+      updateUploadExistingModels(models);
     }
+  });
+
+  // Custom Local Model Uploader
+  initModelUploader({
+    onUploadComplete: () => refreshAll()
   });
 
   // Live NPU / RAM / Thermal telemetry

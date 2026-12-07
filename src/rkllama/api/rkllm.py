@@ -31,7 +31,7 @@ class RKLLM(object):
         self.max_context_len = int(float((options.get("num_ctx", rkllama.config.get("model", "default_num_ctx")))))
         self.rkllm_param.max_context_len = self.max_context_len
         self.rkllm_param.max_new_tokens = int(options.get("max_new_tokens", rkllama.config.get("model", "default_max_new_tokens")))
-        self.rkllm_param.top_k = float(options.get("top_k", rkllama.config.get("model", "default_top_k")))
+        self.rkllm_param.top_k = int(float(options.get("top_k", rkllama.config.get("model", "default_top_k"))))
         self.rkllm_param.top_p = float(options.get("top_p", rkllama.config.get("model", "default_top_p")))
         self.rkllm_param.temperature = float(options.get("temperature", rkllama.config.get("model", "default_temperature")))
         self.rkllm_param.repeat_penalty = float(options.get("repeat_penalty", rkllama.config.get("model", "default_repeat_penalty")))
@@ -243,9 +243,22 @@ class RKLLM(object):
             
         elif model_input_type == RKLLMInputType.RKLLM_INPUT_PROMPT:
             input_text, prompt_cache_file = input
-            
+
+            # Set role="user" so librkllmrt applies the model's embedded chat template
+            rkllm_input.role = b"user"
+            if options and "enable_thinking" in options:
+                think_val = options.get("enable_thinking")
+                rkllm_input.enable_thinking = (
+                    think_val
+                    if isinstance(think_val, bool)
+                    else str(think_val).strip().lower() in ("true", "1", "yes", "on")
+                )
+            else:
+                rkllm_input.enable_thinking = False
+
             # Prompt
-            rkllm_input.input_data.prompt_input = input_text.encode("utf-8")
+            prompt_bytes = input_text.encode("utf-8")
+            rkllm_input.input_data.prompt_input = prompt_bytes
         
         elif model_input_type == RKLLMInputType.RKLLM_INPUT_EMBED:
             embed_input, prompt_cache_file = input

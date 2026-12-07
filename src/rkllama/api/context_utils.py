@@ -42,6 +42,7 @@ class ContextResult:
     effective_max_new_tokens: int
     load_cache_file: Optional[str] = None
     save_cache_file: Optional[str] = None
+    use_native_prompt: bool = False
 
 
 def strip_thinking_blocks(text: str) -> str:
@@ -76,6 +77,48 @@ def _add_image_tags(messages: List[Dict[str, Any]], num_images: int) -> List[Dic
     return result
 
 
+def _estimate_native_tokens(text: str) -> int:
+    """Approximate token count (~4 UTF-8 bytes per token) when using .rkllm's embedded tokenizer."""
+    if not text:
+        return 1
+    return max(1, (len(text.encode("utf-8")) + 3) // 4)
+
+
+def _format_native_prompt(
+    messages: List[Dict[str, Any]],
+    system: str = "",
+    images: Any = None,
+) -> Tuple[int, str, List[Dict[str, Any]]]:
+    """Format messages into a text prompt for librkllmrt's embedded tokenizer (RKLLM_INPUT_PROMPT)."""
+    if system and not (messages and messages[0].get("role") == "system"):
+        prompt_messages = [{"role": "system", "content": system}] + list(messages)
+    else:
+        prompt_messages = list(messages)
+
+    if images:
+        prompt_messages = _add_image_tags(prompt_messages, len(images))
+
+    non_system = [m for m in prompt_messages if m.get("role") != "system"]
+    system_parts = [str(m.get("content") or "") for m in prompt_messages if m.get("role") == "system" and m.get("content")]
+    sys_prefix = "\n\n".join(system_parts).strip()
+
+    if len(non_system) == 1 and non_system[0].get("role") == "user":
+        user_text = str(non_system[0].get("content") or "")
+        final_prompt = f"{sys_prefix}\n\n{user_text}" if sys_prefix else user_text
+    else:
+        lines: List[str] = []
+        if sys_prefix:
+            lines.append(f"System: {sys_prefix}")
+        for msg in non_system:
+            role = str(msg.get("role") or "user").strip().capitalize()
+            content = str(msg.get("content") or "")
+            lines.append(f"{role}: {content}")
+        lines.append("Assistant:")
+        final_prompt = "\n".join(lines)
+
+    return _estimate_native_tokens(final_prompt), final_prompt, prompt_messages
+
+
 def _format_and_tokenize(
     tokenizer: Any,
     messages: List[Dict[str, Any]],
@@ -83,7 +126,13 @@ def _format_and_tokenize(
     tools: Any = None,
     enable_thinking: bool = False,
     images: Any = None,
-) -> Tuple[List[int], str, List[Dict[str, Any]]]:
+) -> Tuple[List[int], int, str, List[Dict[str, Any]]]:
+    if tokenizer is None:
+        est_tokens, final_prompt, prompt_messages = _format_native_prompt(
+            messages, system=system, images=images
+        )
+        return [], est_tokens, final_prompt, prompt_messages
+
     chat_template = getattr(tokenizer, "chat_template", None) or ""
     supports_system_role = "raise_exception('System role not supported')" not in chat_template
 
@@ -103,7 +152,7 @@ def _format_and_tokenize(
         enable_thinking=enable_thinking,
     )
     tokenized = tokenizer(final_prompt, add_special_tokens=False)["input_ids"]
-    return tokenized, final_prompt, prompt_messages
+    return tokenized, len(tokenized), final_prompt, prompt_messages
 
 
 def _hash_prompt_prefix(
@@ -236,14 +285,15 @@ def fit_messages_to_context(
     requested_max_new_tokens = max(1, int(requested_max_new_tokens or 1))
     min_headroom = max(16, int(min_headroom or 256))
 
-    tokens, final_prompt, prompt_messages = _format_and_tokenize(
+    use_native_prompt = tokenizer is None
+    tokens, token_count, final_prompt, prompt_messages = _format_and_tokenize(
         tokenizer, sanitized, system=system, tools=tools, enable_thinking=enable_thinking, images=images
     )
 
     if not max_context_len or max_context_len <= 0:
         load_key, save_key = (
             build_prompt_cache_keys(model_name, sanitized, system, tools, enable_thinking, max_context_len)
-            if enable_prompt_cache
+            if (enable_prompt_cache and not use_native_prompt)
             else (None, None)
         )
         return ContextResult(
@@ -253,11 +303,12 @@ def fit_messages_to_context(
             prompt_messages=prompt_messages,
             trimmed_messages=0,
             was_truncated=False,
-            prompt_tokens=len(tokens),
+            prompt_tokens=token_count,
             max_context_len=max_context_len,
             effective_max_new_tokens=requested_max_new_tokens,
             load_cache_file=load_key,
             save_cache_file=save_key,
+            use_native_prompt=use_native_prompt,
         )
 
     max_context_len = int(max_context_len)
@@ -274,10 +325,10 @@ def fit_messages_to_context(
     trimmed_messages = 0
     was_truncated = False
 
-    if len(tokens) > trim_budget:
+    if token_count > trim_budget:
         if strategy == "error":
-            if len(tokens) > hard_budget:
-                raise ContextOverflowError(len(tokens), max_context_len, hard_budget)
+            if token_count > hard_budget:
+                raise ContextOverflowError(token_count, max_context_len, hard_budget)
         else:
             # 1) Drop oldest turns via binary search over turn boundaries
             candidates = _candidate_trim_indices(sanitized)
@@ -290,7 +341,7 @@ def fit_messages_to_context(
                     mid = (lo + hi) // 2
                     start_idx = candidates[mid]
                     sub_msgs = sanitized[start_idx:]
-                    sub_tokens, sub_prompt, sub_prompt_msgs = _format_and_tokenize(
+                    sub_tokens, sub_count, sub_prompt, sub_prompt_msgs = _format_and_tokenize(
                         tokenizer,
                         sub_msgs,
                         system=system,
@@ -298,22 +349,22 @@ def fit_messages_to_context(
                         enable_thinking=enable_thinking,
                         images=images,
                     )
-                    if len(sub_tokens) <= trim_budget:
+                    if sub_count <= trim_budget:
                         best_pos = mid
-                        best_tuple = (sub_msgs, sub_tokens, sub_prompt, sub_prompt_msgs)
+                        best_tuple = (sub_msgs, sub_tokens, sub_count, sub_prompt, sub_prompt_msgs)
                         hi = mid - 1
                     else:
                         lo = mid + 1
 
                 if best_tuple is not None:
-                    kept_messages, tokens, final_prompt, prompt_messages = best_tuple
+                    kept_messages, tokens, token_count, final_prompt, prompt_messages = best_tuple
                     trimmed_messages = candidates[best_pos]
                 else:
                     # Even the last candidate turn alone exceeds trim_budget; keep only the last turn
                     last_start = candidates[-1]
                     kept_messages = sanitized[last_start:]
                     trimmed_messages = last_start
-                    tokens, final_prompt, prompt_messages = _format_and_tokenize(
+                    tokens, token_count, final_prompt, prompt_messages = _format_and_tokenize(
                         tokenizer,
                         kept_messages,
                         system=system,
@@ -323,7 +374,7 @@ def fit_messages_to_context(
                     )
 
             # 2) If even the single remaining turn exceeds hard_budget, truncate the last user message text
-            if len(tokens) > hard_budget and kept_messages:
+            if token_count > hard_budget and kept_messages:
                 target_idx = None
                 for idx in range(len(kept_messages) - 1, -1, -1):
                     if kept_messages[idx].get("role") == "user" and isinstance(kept_messages[idx].get("content"), str):
@@ -339,7 +390,7 @@ def fit_messages_to_context(
                         mid_c = (lo_c + hi_c) // 2
                         trial_msgs = copy.deepcopy(kept_messages)
                         trial_msgs[target_idx]["content"] = _truncate_text_middle(orig_text, mid_c)
-                        t_tokens, t_prompt, t_prompt_msgs = _format_and_tokenize(
+                        t_tokens, t_count, t_prompt, t_prompt_msgs = _format_and_tokenize(
                             tokenizer,
                             trial_msgs,
                             system=system,
@@ -347,28 +398,28 @@ def fit_messages_to_context(
                             enable_thinking=enable_thinking,
                             images=images,
                         )
-                        if len(t_tokens) <= hard_budget:
-                            best_trunc = (trial_msgs, t_tokens, t_prompt, t_prompt_msgs)
+                        if t_count <= hard_budget:
+                            best_trunc = (trial_msgs, t_tokens, t_count, t_prompt, t_prompt_msgs)
                             lo_c = mid_c + 1
                         else:
                             hi_c = mid_c - 1
 
                     if best_trunc is not None:
-                        kept_messages, tokens, final_prompt, prompt_messages = best_trunc
+                        kept_messages, tokens, token_count, final_prompt, prompt_messages = best_trunc
                         was_truncated = True
 
             # 3) If system prompt / tools alone exceed max_context_len, raise a clean overflow error
-            if len(tokens) >= max_context_len:
-                raise ContextOverflowError(len(tokens), max_context_len, hard_budget)
+            if token_count >= max_context_len:
+                raise ContextOverflowError(token_count, max_context_len, hard_budget)
 
-    remaining_room = max(1, max_context_len - len(tokens))
+    remaining_room = max(1, max_context_len - token_count)
     effective_max_new_tokens = min(requested_max_new_tokens, remaining_room)
 
     if trimmed_messages > 0 or was_truncated:
         logger.info(
             "Context fitted for model '%s': prompt=%d/%d tokens (trimmed=%d msgs, truncated=%s, effective_max_new_tokens=%d)",
             model_name,
-            len(tokens),
+            token_count,
             max_context_len,
             trimmed_messages,
             was_truncated,
@@ -377,7 +428,7 @@ def fit_messages_to_context(
 
     load_key, save_key = (
         build_prompt_cache_keys(model_name, kept_messages, system, tools, enable_thinking, max_context_len)
-        if enable_prompt_cache
+        if (enable_prompt_cache and not use_native_prompt)
         else (None, None)
     )
 
@@ -388,9 +439,10 @@ def fit_messages_to_context(
         prompt_messages=prompt_messages,
         trimmed_messages=trimmed_messages,
         was_truncated=was_truncated,
-        prompt_tokens=len(tokens),
+        prompt_tokens=token_count,
         max_context_len=max_context_len,
         effective_max_new_tokens=effective_max_new_tokens,
         load_cache_file=load_key,
         save_cache_file=save_key,
+        use_native_prompt=use_native_prompt,
     )

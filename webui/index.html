@@ -172,48 +172,199 @@
         <!-- Left Pane: Pull Model & Background Downloads -->
         <div id="leftPane" class="col-span-12 lg:col-span-5 flex flex-col gap-6">
 
-          <!-- Pull Form Card -->
+          <!-- Pull / Upload Model Card -->
           <div class="bg-white dark:bg-zinc-900 border border-neutral-200/70 dark:border-neutral-800/70 rounded-2xl p-6 shadow-sm flex flex-col gap-5">
-            <div class="flex items-center gap-2">
-              <span class="text-neutral-500 dark:text-neutral-400">
-                <svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5M12 15V3"/></svg>
-              </span>
-              <h2 class="text-base font-bold text-neutral-900 dark:text-white">Pull Model from HuggingFace</h2>
+            <!-- Mode Switcher Tabs -->
+            <div class="grid grid-cols-2 gap-1 p-1 rounded-xl bg-neutral-100 dark:bg-zinc-950/70 border border-neutral-200/70 dark:border-neutral-800/70" role="tablist" aria-label="Add model source">
+              <button type="button" id="sourceTabPull" role="tab" aria-selected="true" class="inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg text-xs font-semibold bg-white dark:bg-zinc-800 text-neutral-900 dark:text-white shadow-sm transition-all duration-200">
+                <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="w-3.5 h-3.5"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5M12 15V3"/></svg>
+                <span>Pull from HF</span>
+              </button>
+              <button type="button" id="sourceTabUpload" role="tab" aria-selected="false" class="inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg text-xs font-semibold text-neutral-500 dark:text-neutral-400 hover:text-neutral-900 dark:hover:text-white transition-all duration-200">
+                <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="w-3.5 h-3.5"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
+                <span>Upload Local</span>
+              </button>
             </div>
 
-            <form class="flex flex-col gap-4" id="pullForm">
-              <div class="flex flex-col gap-1.5">
-                <label for="pullRepo" class="text-xs font-semibold text-neutral-500 dark:text-neutral-400 uppercase tracking-wider">HuggingFace Repository or URL</label>
-                <input type="text" id="pullRepo" class="w-full bg-neutral-50 dark:bg-zinc-950/50 border border-neutral-200 dark:border-neutral-800 rounded-xl px-4 py-2.5 text-sm text-neutral-900 dark:text-neutral-100 placeholder-neutral-400 dark:placeholder-zinc-600 transition-all duration-200 focus:outline-none focus:border-indigo-500 dark:focus:border-indigo-400 focus:ring-2 focus:ring-indigo-500/10" placeholder="user/repo or paste full HuggingFace file URL" required>
+            <!-- Panel: Pull from HuggingFace -->
+            <div id="pullPanel" class="flex flex-col gap-5">
+              <div class="flex items-center gap-2">
+                <span class="text-neutral-500 dark:text-neutral-400">
+                  <svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5M12 15V3"/></svg>
+                </span>
+                <h2 class="text-base font-bold text-neutral-900 dark:text-white">Pull Model from HuggingFace</h2>
               </div>
 
-              <div class="flex flex-col gap-1.5">
-                <label for="pullFile" class="text-xs font-semibold text-neutral-500 dark:text-neutral-400 uppercase tracking-wider">Filename (.rkllm / .gguf)</label>
-                <input type="text" id="pullFile" class="w-full bg-neutral-50 dark:bg-zinc-950/50 border border-neutral-200 dark:border-neutral-800 rounded-xl px-4 py-2.5 text-sm text-neutral-900 dark:text-neutral-100 placeholder-neutral-400 dark:placeholder-zinc-600 transition-all duration-200 focus:outline-none focus:border-indigo-500 dark:focus:border-indigo-400 focus:ring-2 focus:ring-indigo-500/10" placeholder="e.g. gemma-3-1b-it_w8a8_g128_rk3588.rkllm" required>
-              </div>
-
-              <div class="flex flex-col gap-1.5">
-                <label for="pullName" class="text-xs font-semibold text-neutral-500 dark:text-neutral-400 uppercase tracking-wider">Local Model Name (alias)</label>
-                <input type="text" id="pullName" class="w-full bg-neutral-50 dark:bg-zinc-950/50 border border-neutral-200 dark:border-neutral-800 rounded-xl px-4 py-2.5 text-sm text-neutral-900 dark:text-neutral-100 placeholder-neutral-400 dark:placeholder-zinc-600 transition-all duration-200 focus:outline-none focus:border-indigo-500 dark:focus:border-indigo-400 focus:ring-2 focus:ring-indigo-500/10" placeholder="e.g. gemma-3:1b">
-                <span class="text-[11px] text-neutral-400 dark:text-neutral-500 italic">Leave empty to use filename as model name</span>
-              </div>
-
-              <button type="submit" id="pullBtn" class="w-full inline-flex items-center justify-center gap-2 px-4 py-3 bg-neutral-900 dark:bg-white hover:bg-neutral-800 dark:hover:bg-neutral-100 text-white dark:text-neutral-950 rounded-xl text-sm font-semibold transition-all duration-200 focus:outline-none focus:ring-2 focus:ring-indigo-500/20 active:scale-[0.98] disabled:opacity-50 disabled:cursor-not-allowed mt-1 shadow-sm">
-                <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="w-4 h-4"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5M12 15V3"/></svg>
-                <span>Pull Model</span>
-              </button>
-
-              <div class="border-t border-neutral-100 dark:border-zinc-800 pt-4 mt-1">
-                <span class="text-xs font-semibold text-neutral-400 dark:text-neutral-500 uppercase tracking-wider block mb-2.5">Quick presets:</span>
-                <div class="flex flex-wrap gap-2" id="presetButtons">
-                  <button type="button" data-repo="whaoyang/unsloth-gemma-3-1b-it-rk3588-1.2.1" data-file="gemma-3-1b-it_w8a8_g128_rk3588.rkllm" data-name="gemma-3:1b" class="px-3 py-1 rounded-full text-xs font-medium border border-neutral-200 dark:border-neutral-800 bg-neutral-50 dark:bg-zinc-950/40 hover:border-neutral-300 dark:hover:border-zinc-700 text-neutral-600 dark:text-neutral-400 hover:text-neutral-900 dark:hover:text-neutral-100 transition-all duration-150 active:scale-95">Gemma 3 1B</button>
-                  <button type="button" data-repo="whaoyang/unsloth-gemma-3-4b-it-rk3588-1.2.1" data-file="gemma3-4b-rk3588-w8a8_g128-opt-0-hybrid-ratio-0.25.rkllm" data-name="gemma-3:4b" class="px-3 py-1 rounded-full text-xs font-medium border border-neutral-200 dark:border-neutral-800 bg-neutral-50 dark:bg-zinc-950/40 hover:border-neutral-300 dark:hover:border-zinc-700 text-neutral-600 dark:text-neutral-400 hover:text-neutral-900 dark:hover:text-neutral-100 transition-all duration-150 active:scale-95">Gemma 3 4B</button>
-                  <button type="button" data-repo="punchnox/Tinnyllama-1.1B-rk3588-rkllm-1.1.4" data-file="TinyLlama-1.1B-Chat-v1.0-rk3588-w8a8-opt-0-hybrid-ratio-0.5.rkllm" data-name="tinyllama-chat:1.1b" class="px-3 py-1 rounded-full text-xs font-medium border border-neutral-200 dark:border-neutral-800 bg-neutral-50 dark:bg-zinc-950/40 hover:border-neutral-300 dark:hover:border-zinc-700 text-neutral-600 dark:text-neutral-400 hover:text-neutral-900 dark:hover:text-neutral-100 transition-all duration-150 active:scale-95">TinyLlama 1.1B</button>
-                  <button type="button" data-repo="c01zaut/Qwen2.5-3B-Instruct-RK3588-1.1.4" data-file="Qwen2.5-3B-Instruct-rk3588-w8a8-opt-0-hybrid-ratio-0.0.rkllm" data-name="qwen2.5:3b" class="px-3 py-1 rounded-full text-xs font-medium border border-neutral-200 dark:border-neutral-800 bg-neutral-50 dark:bg-zinc-950/40 hover:border-neutral-300 dark:hover:border-zinc-700 text-neutral-600 dark:text-neutral-400 hover:text-neutral-900 dark:hover:text-neutral-100 transition-all duration-150 active:scale-95">Qwen 2.5 3B</button>
-                  <button type="button" data-repo="limcheekin/Qwen2.5-0.5B-Instruct-rk3588-1.1.4" data-file="Qwen2.5-0.5B-Instruct-rk3588-w8a8-opt-0-hybrid-ratio-0.0.rkllm" data-name="qwen2.5:0.5b" class="px-3 py-1 rounded-full text-xs font-medium border border-neutral-200 dark:border-neutral-800 bg-neutral-50 dark:bg-zinc-950/40 hover:border-neutral-300 dark:hover:border-zinc-700 text-neutral-600 dark:text-neutral-400 hover:text-neutral-900 dark:hover:text-neutral-100 transition-all duration-150 active:scale-95">Qwen 2.5 0.5B</button>
+              <form class="flex flex-col gap-4" id="pullForm">
+                <div class="flex flex-col gap-1.5">
+                  <label for="pullRepo" class="text-xs font-semibold text-neutral-500 dark:text-neutral-400 uppercase tracking-wider">HuggingFace Repository or URL</label>
+                  <input type="text" id="pullRepo" class="w-full bg-neutral-50 dark:bg-zinc-950/50 border border-neutral-200 dark:border-neutral-800 rounded-xl px-4 py-2.5 text-sm text-neutral-900 dark:text-neutral-100 placeholder-neutral-400 dark:placeholder-zinc-600 transition-all duration-200 focus:outline-none focus:border-indigo-500 dark:focus:border-indigo-400 focus:ring-2 focus:ring-indigo-500/10" placeholder="user/repo or paste full HuggingFace file URL" required>
                 </div>
+
+                <div class="flex flex-col gap-1.5">
+                  <label for="pullFile" class="text-xs font-semibold text-neutral-500 dark:text-neutral-400 uppercase tracking-wider">Filename (.rkllm / .gguf)</label>
+                  <input type="text" id="pullFile" class="w-full bg-neutral-50 dark:bg-zinc-950/50 border border-neutral-200 dark:border-neutral-800 rounded-xl px-4 py-2.5 text-sm text-neutral-900 dark:text-neutral-100 placeholder-neutral-400 dark:placeholder-zinc-600 transition-all duration-200 focus:outline-none focus:border-indigo-500 dark:focus:border-indigo-400 focus:ring-2 focus:ring-indigo-500/10" placeholder="e.g. gemma-3-1b-it_w8a8_g128_rk3588.rkllm" required>
+                </div>
+
+                <div class="flex flex-col gap-1.5">
+                  <label for="pullName" class="text-xs font-semibold text-neutral-500 dark:text-neutral-400 uppercase tracking-wider">Local Model Name (alias)</label>
+                  <input type="text" id="pullName" class="w-full bg-neutral-50 dark:bg-zinc-950/50 border border-neutral-200 dark:border-neutral-800 rounded-xl px-4 py-2.5 text-sm text-neutral-900 dark:text-neutral-100 placeholder-neutral-400 dark:placeholder-zinc-600 transition-all duration-200 focus:outline-none focus:border-indigo-500 dark:focus:border-indigo-400 focus:ring-2 focus:ring-indigo-500/10" placeholder="e.g. gemma-3:1b">
+                  <span class="text-[11px] text-neutral-400 dark:text-neutral-500 italic">Leave empty to use filename as model name</span>
+                </div>
+
+                <button type="submit" id="pullBtn" class="w-full inline-flex items-center justify-center gap-2 px-4 py-3 bg-neutral-900 dark:bg-white hover:bg-neutral-800 dark:hover:bg-neutral-100 text-white dark:text-neutral-950 rounded-xl text-sm font-semibold transition-all duration-200 focus:outline-none focus:ring-2 focus:ring-indigo-500/20 active:scale-[0.98] disabled:opacity-50 disabled:cursor-not-allowed mt-1 shadow-sm">
+                  <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="w-4 h-4"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5M12 15V3"/></svg>
+                  <span>Pull Model</span>
+                </button>
+
+                <div class="border-t border-neutral-100 dark:border-zinc-800 pt-4 mt-1">
+                  <span class="text-xs font-semibold text-neutral-400 dark:text-neutral-500 uppercase tracking-wider block mb-2.5">Quick presets:</span>
+                  <div class="flex flex-wrap gap-2" id="presetButtons">
+                    <button type="button" data-repo="whaoyang/unsloth-gemma-3-1b-it-rk3588-1.2.1" data-file="gemma-3-1b-it_w8a8_g128_rk3588.rkllm" data-name="gemma-3:1b" class="px-3 py-1 rounded-full text-xs font-medium border border-neutral-200 dark:border-neutral-800 bg-neutral-50 dark:bg-zinc-950/40 hover:border-neutral-300 dark:hover:border-zinc-700 text-neutral-600 dark:text-neutral-400 hover:text-neutral-900 dark:hover:text-neutral-100 transition-all duration-150 active:scale-95">Gemma 3 1B</button>
+                    <button type="button" data-repo="whaoyang/unsloth-gemma-3-4b-it-rk3588-1.2.1" data-file="gemma3-4b-rk3588-w8a8_g128-opt-0-hybrid-ratio-0.25.rkllm" data-name="gemma-3:4b" class="px-3 py-1 rounded-full text-xs font-medium border border-neutral-200 dark:border-neutral-800 bg-neutral-50 dark:bg-zinc-950/40 hover:border-neutral-300 dark:hover:border-zinc-700 text-neutral-600 dark:text-neutral-400 hover:text-neutral-900 dark:hover:text-neutral-100 transition-all duration-150 active:scale-95">Gemma 3 4B</button>
+                    <button type="button" data-repo="punchnox/Tinnyllama-1.1B-rk3588-rkllm-1.1.4" data-file="TinyLlama-1.1B-Chat-v1.0-rk3588-w8a8-opt-0-hybrid-ratio-0.5.rkllm" data-name="tinyllama-chat:1.1b" class="px-3 py-1 rounded-full text-xs font-medium border border-neutral-200 dark:border-neutral-800 bg-neutral-50 dark:bg-zinc-950/40 hover:border-neutral-300 dark:hover:border-zinc-700 text-neutral-600 dark:text-neutral-400 hover:text-neutral-900 dark:hover:text-neutral-100 transition-all duration-150 active:scale-95">TinyLlama 1.1B</button>
+                    <button type="button" data-repo="c01zaut/Qwen2.5-3B-Instruct-RK3588-1.1.4" data-file="Qwen2.5-3B-Instruct-rk3588-w8a8-opt-0-hybrid-ratio-0.0.rkllm" data-name="qwen2.5:3b" class="px-3 py-1 rounded-full text-xs font-medium border border-neutral-200 dark:border-neutral-800 bg-neutral-50 dark:bg-zinc-950/40 hover:border-neutral-300 dark:hover:border-zinc-700 text-neutral-600 dark:text-neutral-400 hover:text-neutral-900 dark:hover:text-neutral-100 transition-all duration-150 active:scale-95">Qwen 2.5 3B</button>
+                    <button type="button" data-repo="limcheekin/Qwen2.5-0.5B-Instruct-rk3588-1.1.4" data-file="Qwen2.5-0.5B-Instruct-rk3588-w8a8-opt-0-hybrid-ratio-0.0.rkllm" data-name="qwen2.5:0.5b" class="px-3 py-1 rounded-full text-xs font-medium border border-neutral-200 dark:border-neutral-800 bg-neutral-50 dark:bg-zinc-950/40 hover:border-neutral-300 dark:hover:border-zinc-700 text-neutral-600 dark:text-neutral-400 hover:text-neutral-900 dark:hover:text-neutral-100 transition-all duration-150 active:scale-95">Qwen 2.5 0.5B</button>
+                  </div>
+                </div>
+              </form>
+            </div>
+
+            <!-- Panel: Upload Local Model -->
+            <div id="uploadPanel" class="hidden flex-col gap-5">
+              <div class="flex items-center gap-2">
+                <span class="text-neutral-500 dark:text-neutral-400">
+                  <svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
+                </span>
+                <h2 class="text-base font-bold text-neutral-900 dark:text-white">Upload Custom Model</h2>
               </div>
-            </form>
+
+              <form class="flex flex-col gap-4" id="uploadForm">
+                <!-- Drag-and-drop Weight Dropzone -->
+                <div class="flex flex-col gap-1.5">
+                  <label for="uploadModelFile" class="text-xs font-semibold text-neutral-500 dark:text-neutral-400 uppercase tracking-wider">Model Weight File (.rkllm / .gguf)</label>
+                  <div id="uploadDropzone" class="relative flex flex-col items-center justify-center gap-2 p-5 rounded-xl border-2 border-dashed border-neutral-200 dark:border-neutral-800 bg-neutral-50 dark:bg-zinc-950/50 hover:border-indigo-500/60 dark:hover:border-indigo-400/60 transition-colors cursor-pointer text-center">
+                    <input type="file" id="uploadModelFile" accept=".rkllm,.gguf" class="sr-only">
+                    <div class="w-9 h-9 rounded-lg bg-white dark:bg-zinc-900 border border-neutral-200 dark:border-neutral-800 flex items-center justify-center text-neutral-500 dark:text-neutral-400">
+                      <svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
+                    </div>
+                    <div id="uploadDropzoneLabel" class="text-xs font-medium text-neutral-600 dark:text-neutral-300">
+                      Drop your <span class="font-semibold text-neutral-900 dark:text-white">.rkllm</span> or <span class="font-semibold text-neutral-900 dark:text-white">.gguf</span> file here, or <span class="text-indigo-600 dark:text-indigo-400 font-semibold">browse</span>
+                    </div>
+                    <div id="uploadSelectedFileMeta" class="hidden text-[11px] font-medium text-indigo-600 dark:text-indigo-400"></div>
+                  </div>
+                </div>
+
+                <!-- Model Name (Alias) -->
+                <div class="flex flex-col gap-1.5">
+                  <label for="uploadModelName" class="text-xs font-semibold text-neutral-500 dark:text-neutral-400 uppercase tracking-wider">Local Model Name (alias)</label>
+                  <input type="text" id="uploadModelName" class="w-full bg-neutral-50 dark:bg-zinc-950/50 border border-neutral-200 dark:border-neutral-800 rounded-xl px-4 py-2.5 text-sm text-neutral-900 dark:text-neutral-100 placeholder-neutral-400 dark:placeholder-zinc-600 transition-all duration-200 focus:outline-none focus:border-indigo-500 dark:focus:border-indigo-400 focus:ring-2 focus:ring-indigo-500/10" placeholder="e.g. my-custom-model:3b" required>
+                  <label class="inline-flex items-center gap-2 text-xs text-neutral-600 dark:text-neutral-400 cursor-pointer mt-0.5">
+                    <input type="checkbox" id="uploadOverwrite" class="rounded border-neutral-300 dark:border-neutral-700 text-indigo-600 focus:ring-indigo-500">
+                    <span>Overwrite if a model with this name already exists</span>
+                  </label>
+                </div>
+
+                <!-- Tokenizer Source (for .rkllm) -->
+                <div id="uploadTokenizerSection" class="flex flex-col gap-2 p-3.5 rounded-xl bg-neutral-50 dark:bg-zinc-950/40 border border-neutral-200/70 dark:border-neutral-800/70">
+                  <label for="uploadTokenizerMode" class="text-xs font-semibold text-neutral-500 dark:text-neutral-400 uppercase tracking-wider">Tokenizer Source (.rkllm)</label>
+                  <select id="uploadTokenizerMode" class="w-full bg-white dark:bg-zinc-900 border border-neutral-200 dark:border-neutral-800 rounded-xl px-3 py-2 text-xs font-medium text-neutral-800 dark:text-neutral-200 focus:outline-none focus:border-indigo-500 dark:focus:border-indigo-400">
+                    <option value="embedded">Embedded in .rkllm (No extra files needed)</option>
+                    <option value="local">Upload local tokenizer files (tokenizer.json, etc.)</option>
+                    <option value="hf">HuggingFace base model repository ID</option>
+                    <option value="copy">Copy tokenizer from an existing installed model</option>
+                  </select>
+
+                  <div id="uploadTokenizerEmbeddedNote" class="text-[11px] text-neutral-500 dark:text-neutral-400">
+                    Uses the built-in RKLLM runtime tokenizer directly—just upload your single <span class="font-mono">.rkllm</span> file.
+                  </div>
+
+                  <div id="uploadTokenizerHfWrap" class="hidden flex-col gap-1.5">
+                    <input type="text" id="uploadHfRepo" class="w-full bg-white dark:bg-zinc-900 border border-neutral-200 dark:border-neutral-800 rounded-xl px-3 py-2 text-xs text-neutral-900 dark:text-neutral-100 placeholder-neutral-400 dark:placeholder-zinc-600 focus:outline-none focus:border-indigo-500 dark:focus:border-indigo-400" placeholder="e.g. Qwen/Qwen2.5-3B-Instruct">
+                    <span class="text-[11px] text-neutral-400 dark:text-neutral-500">RKLLama downloads tokenizer files once from this repo on first use.</span>
+                  </div>
+
+                  <div id="uploadTokenizerLocalWrap" class="hidden flex-col gap-1.5">
+                    <input type="file" id="uploadTokenizerFiles" multiple accept=".json,.jinja,.model,.txt" class="w-full text-xs text-neutral-600 dark:text-neutral-300 file:mr-3 file:py-1.5 file:px-3 file:rounded-lg file:border file:border-neutral-200 dark:file:border-neutral-700 file:text-xs file:font-semibold file:bg-white dark:file:bg-zinc-900 file:text-neutral-700 dark:file:text-neutral-200 hover:file:bg-neutral-100 dark:hover:file:bg-zinc-800">
+                    <div id="uploadTokenizerFilesSummary" class="text-[11px] text-neutral-400 dark:text-neutral-500">Select tokenizer.json, tokenizer_config.json, chat_template.jinja, tokenizer.model, etc.</div>
+                  </div>
+
+                  <div id="uploadTokenizerCopyWrap" class="hidden flex-col gap-1.5">
+                    <select id="uploadCopyTokenizerModel" class="w-full bg-white dark:bg-zinc-900 border border-neutral-200 dark:border-neutral-800 rounded-xl px-3 py-2 text-xs text-neutral-800 dark:text-neutral-200 focus:outline-none focus:border-indigo-500 dark:focus:border-indigo-400">
+                      <option value="">Select installed model...</option>
+                    </select>
+                    <span class="text-[11px] text-neutral-400 dark:text-neutral-500">Clones <span class="font-mono">tokenizer/</span> from the chosen model.</span>
+                  </div>
+                </div>
+
+                <!-- Optional Companion Files & Modelfile Overrides -->
+                <details class="rounded-xl border border-neutral-200/70 dark:border-neutral-800/70 bg-neutral-50/70 dark:bg-zinc-950/30 p-3.5">
+                  <summary class="text-xs font-semibold text-neutral-600 dark:text-neutral-300 cursor-pointer select-none">
+                    Optional: Vision Encoder (.rknn), GGUF Companions &amp; Modelfile Options
+                  </summary>
+                  <div class="flex flex-col gap-3 mt-3 pt-3 border-t border-neutral-200/60 dark:border-neutral-800/60">
+                    <div class="flex flex-col gap-1">
+                      <label for="uploadCompanionFiles" class="text-[11px] font-semibold text-neutral-500 dark:text-neutral-400 uppercase tracking-wider">Companion Files (.rknn / mmproj .gguf / config.ini)</label>
+                      <input type="file" id="uploadCompanionFiles" multiple accept=".rknn,.gguf,.ini" class="w-full text-xs text-neutral-600 dark:text-neutral-300 file:mr-3 file:py-1 file:px-2.5 file:rounded-lg file:border file:border-neutral-200 dark:file:border-neutral-700 file:text-xs file:font-semibold file:bg-white dark:file:bg-zinc-900 file:text-neutral-700 dark:file:text-neutral-200">
+                    </div>
+
+                    <div class="flex flex-col gap-1">
+                      <label for="uploadModelfile" class="text-[11px] font-semibold text-neutral-500 dark:text-neutral-400 uppercase tracking-wider">Custom Modelfile (optional)</label>
+                      <input type="file" id="uploadModelfile" class="w-full text-xs text-neutral-600 dark:text-neutral-300 file:mr-3 file:py-1 file:px-2.5 file:rounded-lg file:border file:border-neutral-200 dark:file:border-neutral-700 file:text-xs file:font-semibold file:bg-white dark:file:bg-zinc-900 file:text-neutral-700 dark:file:text-neutral-200">
+                    </div>
+
+                    <div class="grid grid-cols-2 gap-2.5">
+                      <div class="flex flex-col gap-1">
+                        <label for="uploadNumCtx" class="text-[11px] font-semibold text-neutral-500 dark:text-neutral-400 uppercase tracking-wider">NUM_CTX</label>
+                        <input type="number" id="uploadNumCtx" min="512" step="512" placeholder="default (4096)" class="w-full bg-white dark:bg-zinc-900 border border-neutral-200 dark:border-neutral-800 rounded-lg px-2.5 py-1.5 text-xs text-neutral-900 dark:text-neutral-100 focus:outline-none focus:border-indigo-500">
+                      </div>
+                      <div class="flex flex-col justify-end pb-1">
+                        <label class="inline-flex items-center gap-2 text-xs text-neutral-600 dark:text-neutral-300 cursor-pointer">
+                          <input type="checkbox" id="uploadEnableThinking" class="rounded border-neutral-300 dark:border-neutral-700 text-indigo-600">
+                          <span>Enable Thinking</span>
+                        </label>
+                      </div>
+                    </div>
+
+                    <div class="flex flex-col gap-1">
+                      <label for="uploadSystemPrompt" class="text-[11px] font-semibold text-neutral-500 dark:text-neutral-400 uppercase tracking-wider">System Prompt</label>
+                      <textarea id="uploadSystemPrompt" rows="2" placeholder="Optional default system prompt..." class="w-full bg-white dark:bg-zinc-900 border border-neutral-200 dark:border-neutral-800 rounded-lg px-2.5 py-1.5 text-xs text-neutral-900 dark:text-neutral-100 focus:outline-none focus:border-indigo-500"></textarea>
+                    </div>
+
+                    <!-- Vision Modelfile Fields (shown when a .rknn file is selected) -->
+                    <div id="uploadVisionFields" class="hidden flex-col gap-2 pt-2 border-t border-neutral-200/60 dark:border-neutral-800/60">
+                      <div class="text-[11px] font-semibold text-indigo-600 dark:text-indigo-400 uppercase tracking-wider">Vision Encoder Parameters (.rknn)</div>
+                      <div class="grid grid-cols-3 gap-2">
+                        <input type="number" id="uploadImageWidth" placeholder="Width (392)" class="bg-white dark:bg-zinc-900 border border-neutral-200 dark:border-neutral-800 rounded-lg px-2 py-1.5 text-xs text-neutral-900 dark:text-neutral-100">
+                        <input type="number" id="uploadImageHeight" placeholder="Height (392)" class="bg-white dark:bg-zinc-900 border border-neutral-200 dark:border-neutral-800 rounded-lg px-2 py-1.5 text-xs text-neutral-900 dark:text-neutral-100">
+                        <input type="number" id="uploadNImageTokens" placeholder="Tokens (196)" class="bg-white dark:bg-zinc-900 border border-neutral-200 dark:border-neutral-800 rounded-lg px-2 py-1.5 text-xs text-neutral-900 dark:text-neutral-100">
+                      </div>
+                      <div class="grid grid-cols-3 gap-2">
+                        <input type="text" id="uploadImgStart" placeholder="IMG_START" class="bg-white dark:bg-zinc-900 border border-neutral-200 dark:border-neutral-800 rounded-lg px-2 py-1.5 text-xs text-neutral-900 dark:text-neutral-100 font-mono">
+                        <input type="text" id="uploadImgEnd" placeholder="IMG_END" class="bg-white dark:bg-zinc-900 border border-neutral-200 dark:border-neutral-800 rounded-lg px-2 py-1.5 text-xs text-neutral-900 dark:text-neutral-100 font-mono">
+                        <input type="text" id="uploadImgContent" placeholder="IMG_CONTENT" class="bg-white dark:bg-zinc-900 border border-neutral-200 dark:border-neutral-800 rounded-lg px-2 py-1.5 text-xs text-neutral-900 dark:text-neutral-100 font-mono">
+                      </div>
+                    </div>
+                  </div>
+                </details>
+
+                <button type="submit" id="uploadBtn" class="w-full inline-flex items-center justify-center gap-2 px-4 py-3 bg-neutral-900 dark:bg-white hover:bg-neutral-800 dark:hover:bg-neutral-100 text-white dark:text-neutral-950 rounded-xl text-sm font-semibold transition-all duration-200 focus:outline-none focus:ring-2 focus:ring-indigo-500/20 active:scale-[0.98] disabled:opacity-50 disabled:cursor-not-allowed mt-1 shadow-sm">
+                  <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="w-4 h-4"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
+                  <span>Upload Model</span>
+                </button>
+              </form>
+            </div>
+          </div>
+
+          <!-- Active Uploads Section -->
+          <div class="bg-white dark:bg-zinc-900 border border-neutral-200/70 dark:border-neutral-800/70 rounded-2xl p-6 shadow-sm flex flex-col gap-4 hidden transition-all duration-300" id="uploadsSection">
+            <div class="flex items-center gap-2 pb-3 border-b border-neutral-100 dark:border-zinc-800/70">
+              <span class="text-neutral-500 dark:text-neutral-400">
+                <svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
+              </span>
+              <h2 class="text-base font-bold text-neutral-900 dark:text-white">Uploads</h2>
+            </div>
+            <div class="flex flex-col gap-3" id="uploadsList"></div>
           </div>
 
           <!-- Background Downloads Section -->

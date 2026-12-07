@@ -80,7 +80,7 @@ class EndpointHandler:
         enable_prompt_cache=None,
     ) -> ContextResult:
         """Prepare, sanitize, trim/validate, and tokenize a prompt against the model's context budget."""
-        tokenizer = EndpointHandler.get_tokenizer(model_name)
+        tokenizer = EndpointHandler.get_tokenizer(model_name, allow_native_fallback=True)
         opts = options or {}
 
         strategy = opts.get(
@@ -312,8 +312,34 @@ class EndpointHandler:
             return tokenizer
 
     @staticmethod
-    def get_tokenizer(model_name):
-        """Get the tokenizer for the model with in-memory caching. First try local filesystem, then HF."""
+    def has_local_tokenizer(model_name, models_dir=None) -> bool:
+        """Return True if models/<model_name>/tokenizer contains a valid tokenizer vocabulary file."""
+        base_dir = models_dir or rkllama.config.get_path("models")
+        local_tokenizer_path = os.path.join(base_dir, model_name, "tokenizer")
+        if not os.path.isdir(local_tokenizer_path):
+            return False
+        try:
+            entries = set(os.listdir(local_tokenizer_path))
+        except OSError:
+            return False
+        return bool(entries & EndpointHandler._VOCAB_INDICATOR_FILES)
+
+    @staticmethod
+    def invalidate_tokenizer_cache(model_name, models_dir=None):
+        """Remove any cached tokenizer entry for model_name."""
+        base_dir = models_dir or rkllama.config.get_path("models")
+        with EndpointHandler._tokenizer_cache_lock:
+            EndpointHandler._tokenizer_cache.pop((base_dir, model_name), None)
+            for key in [k for k in EndpointHandler._tokenizer_cache if k[1] == model_name]:
+                EndpointHandler._tokenizer_cache.pop(key, None)
+
+    @staticmethod
+    def get_tokenizer(model_name, allow_native_fallback=False):
+        """Get the tokenizer for the model with in-memory caching. First try local filesystem, then HF.
+
+        When allow_native_fallback is True and neither a local tokenizer directory nor HUGGINGFACE_PATH
+        is configured, returns None so inference uses librkllmrt's embedded tokenizer (RKLLM_INPUT_PROMPT).
+        """
         models_dir = rkllama.config.get_path("models")
         cache_key = (models_dir, model_name)
 
@@ -326,15 +352,21 @@ class EndpointHandler:
         local_tokenizer_path = os.path.join(models_dir, model_name, "tokenizer")
         
         if not os.path.isdir(local_tokenizer_path):
-            logger.debug("Local Tokenizer doesn't exists!")
+            logger.debug("Local Tokenizer doesn't exist!")
 
             # Get model specific tokenizer from Hugging Face specified in Modelfile
             raw_hf = get_property_modelfile(model_name, "HUGGINGFACE_PATH", models_dir)
-            if not raw_hf:
+            model_in_hf = raw_hf.replace('"', '').replace("'", "").strip() if raw_hf else ""
+            if not model_in_hf:
+                if allow_native_fallback:
+                    logger.info(
+                        f"No local tokenizer or HUGGINGFACE_PATH configured for '{model_name}'; "
+                        "falling back to embedded .rkllm tokenizer (RKLLM_INPUT_PROMPT)."
+                    )
+                    return None
                 raise ValueError(
-                    f"HUGGINGFACE_PATH is not configured in Modelfile for model '{model_name}'."
+                    f"HUGGINGFACE_PATH is not configured in Modelfile and no local tokenizer exists for model '{model_name}'."
                 )
-            model_in_hf = raw_hf.replace('"', '').replace("'", "").strip()
             logger.info(f"Download the tokenizer only one time from Hugging face repo: {model_in_hf}")
             
             tokenizer = EndpointHandler._load_and_save_tokenizer_from_hf(model_in_hf, local_tokenizer_path)
@@ -546,12 +578,15 @@ class ChatEndpointHandler(EndpointHandler):
                 "prompt_tokens_estimated": ctx.prompt_tokens,
             }
 
-            # If Multimodal request, pass formatted string; otherwise pass token IDs
-            if not images:
+            # If Multimodal or native embedded-tokenizer request, pass formatted string; otherwise pass token IDs
+            if not images and not ctx.use_native_prompt:
                 final_prompt = ctx.tokens
             else:
                 if DEBUG_MODE:
-                    logger.debug("Multimodal request detected. Skipping tokenization.")
+                    logger.debug(
+                        "Passing text prompt directly (%s).",
+                        "multimodal" if images else "embedded .rkllm tokenizer",
+                    )
                 final_prompt = ctx.final_prompt
             
             # Ollama request handling 
@@ -1009,11 +1044,14 @@ class GenerateEndpointHandler(EndpointHandler):
                 "prompt_tokens_estimated": ctx.prompt_tokens,
             }
 
-            if not images:
+            if not images and not ctx.use_native_prompt:
                 final_prompt = ctx.tokens
             else:
                 if DEBUG_MODE:
-                    logger.debug("Multimodal request detected. Skipping tokenization.")
+                    logger.debug(
+                        "Passing text prompt directly (%s).",
+                        "multimodal" if images else "embedded .rkllm tokenizer",
+                    )
                 final_prompt = ctx.final_prompt
                 
             # Ollama request handling 

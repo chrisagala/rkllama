@@ -1222,9 +1222,17 @@ class WorkerManager:
         if model_name in self.workers.keys():
             # Construct model input
             model_input = (prompt_input, prompt_cache_file)
-            
+            input_type = (
+                RKLLMInputType.RKLLM_INPUT_PROMPT
+                if isinstance(prompt_input, str)
+                else RKLLMInputType.RKLLM_INPUT_TOKEN
+            )
+
             # Send the inference task
-            parent_conn = self.send_task(model_name, (WORKER_TASK_INFERENCE,RKLLMInferMode.RKLLM_INFER_GENERATE, RKLLMInputType.RKLLM_INPUT_TOKEN, model_input, options))
+            parent_conn = self.send_task(
+                model_name,
+                (WORKER_TASK_INFERENCE, RKLLMInferMode.RKLLM_INFER_GENERATE, input_type, model_input, options),
+            )
             
             # Clear the cache to save memory. Load Prompt caching file is enable before the new inference
             self.clear_cache_worker(model_name)

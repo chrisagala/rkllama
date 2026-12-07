@@ -78,7 +78,7 @@ export function parseHuggingFaceInput(raw) {
   return null;
 }
 
-function suggestAliasFromFilename(file) {
+export function suggestAliasFromFilename(file) {
   const base = file.split('/').pop().replace(/\.(rkllm|gguf)$/i, '');
   const paramMatch = base.match(/(\d+(?:\.\d+)?)[bB]/);
   const cleaned = base
@@ -401,6 +401,7 @@ async function handleInspectModel(name) {
       ['Family', details.family || '—'],
       ['Parameters', details.parameter_size || '—'],
       ['Quantization', details.quantization_level || '—'],
+      ['Tokenizer', data.tokenizer_source || details.tokenizer_source || '—'],
       ['File Size', sizeText],
       ['License', data.license ? data.license.slice(0, 60) : '—']
     ];

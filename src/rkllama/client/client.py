@@ -2,11 +2,14 @@ import requests
 import json
 import sys
 import os
+import argparse
 import configparser
 import re
 import subprocess
+import time
 
 import rkllama.config
+from rkllama.api.upload_utils import ALLOWED_TOKENIZER_FILES
 
 STREAM_MODE = True
 VERBOSE = False
@@ -34,6 +37,7 @@ def print_help():
     print(f"{YELLOW}list{RESET}                     : Lists all available models on the server.")
     print(f"{YELLOW}info{RESET}                     : Show informations for a specific model.")
     print(f"{YELLOW}pull hf/model/file.rkllm{RESET} : Downloads a model via a file from Hugging Face.")
+    print(f"{YELLOW}upload file.rkllm [opts]{RESET} : Uploads a custom local model (.rkllm/.gguf) to the server.")
     print(f"{YELLOW}rm model.rkllm{RESET}           : Remove the model.")
     print(f"{YELLOW}load model.rkllm{RESET}         : Loads a specific model.")
     print(f"{YELLOW}unload model.rkllm{RESET}       : Unloads a specific model.")
@@ -568,6 +572,204 @@ def show_model_info(model_name):
         print(f"{RED}Query error: {e}{RESET}")
 
 
+def _build_upload_parser():
+    parser = argparse.ArgumentParser(
+        prog="rkllama_client upload",
+        description="Upload a custom-built .rkllm or .gguf model (and optional companions/tokenizer) to the RKLLama server.",
+    )
+    parser.add_argument("model_file", help="Path to primary .rkllm or .gguf model file")
+    parser.add_argument("--name", dest="model_name", default="", help="Local model alias on server (defaults to filename stem)")
+    parser.add_argument("--hf-repo", dest="huggingface_path", default="", help="Optional HuggingFace base repo ID for tokenizer")
+    parser.add_argument("--tokenizer-dir", dest="tokenizer_dir", default="", help="Optional local directory containing tokenizer files")
+    parser.add_argument("--copy-tokenizer-from", dest="copy_tokenizer_from", default="", help="Optional existing model name to copy tokenizer/ from")
+    parser.add_argument("--encoder", dest="encoder", default="", help="Optional .rknn vision encoder file")
+    parser.add_argument("--companion", dest="companions", action="append", default=[], help="Optional companion file (.rknn, mmproj .gguf, config.ini); repeatable")
+    parser.add_argument("--modelfile", dest="modelfile", default="", help="Optional custom Modelfile path")
+    parser.add_argument("--num-ctx", dest="num_ctx", type=int, default=None, help="Context window size (NUM_CTX)")
+    parser.add_argument("--system", dest="system", default="", help="Default system prompt")
+    parser.add_argument("--enable-thinking", dest="enable_thinking", action="store_true", help="Enable thinking mode in Modelfile")
+    parser.add_argument("--system-prompt", dest="system_prompt", default="", help="Native RKLLM SYSTEM_PROMPT template override")
+    parser.add_argument("--prompt-prefix", dest="prompt_prefix", default="", help="Native RKLLM PROMPT_PREFIX template override")
+    parser.add_argument("--prompt-postfix", dest="prompt_postfix", default="", help="Native RKLLM PROMPT_POSTFIX template override")
+    parser.add_argument("--image-width", dest="image_width", type=int, default=None, help="Vision encoder IMAGE_WIDTH")
+    parser.add_argument("--image-height", dest="image_height", type=int, default=None, help="Vision encoder IMAGE_HEIGHT")
+    parser.add_argument("--n-image-tokens", dest="n_image_tokens", type=int, default=None, help="Vision encoder N_IMAGE_TOKENS")
+    parser.add_argument("--img-start", dest="img_start", default="", help="Vision IMG_START token")
+    parser.add_argument("--img-end", dest="img_end", default="", help="Vision IMG_END token")
+    parser.add_argument("--img-content", dest="img_content", default="", help="Vision IMG_CONTENT token")
+    parser.add_argument("--overwrite", action="store_true", help="Overwrite existing model if already installed")
+    parser.add_argument("--chunk-mb", dest="chunk_mb", type=int, default=16, help="Chunk size in MB (default: 16)")
+    return parser
+
+
+def upload_model(argv_args):
+    """Upload a local custom-built model using the chunked resumable upload API."""
+    parser = _build_upload_parser()
+    try:
+        args = parser.parse_args(argv_args)
+    except SystemExit:
+        return False
+
+    if not os.path.isfile(args.model_file):
+        print(f"{RED}Error: Model file not found: {args.model_file}{RESET}")
+        return False
+
+    model_name = args.model_name.strip() or os.path.splitext(os.path.basename(args.model_file))[0]
+    chunk_size = max(1, int(args.chunk_mb)) * 1024 * 1024
+
+    file_specs = []
+    file_paths = {}
+
+    def _register_file(role, path, override_name=None):
+        if not os.path.isfile(path):
+            raise FileNotFoundError(f"File not found: {path}")
+        fname = override_name or os.path.basename(path)
+        if role == "companion" and fname.lower() == "config.ini":
+            fname = "config.ini"
+        fsize = os.path.getsize(path)
+        fid = f"{role}:{fname}"
+        file_specs.append({"role": role, "filename": fname, "size": fsize})
+        file_paths[fid] = (path, fsize)
+
+    try:
+        _register_file("weight", args.model_file)
+        if args.encoder:
+            _register_file("encoder", args.encoder)
+        for comp in args.companions or []:
+            role = "encoder" if comp.lower().endswith(".rknn") else "companion"
+            _register_file(role, comp)
+        if args.modelfile:
+            _register_file("modelfile", args.modelfile, override_name="Modelfile")
+        if args.tokenizer_dir:
+            if not os.path.isdir(args.tokenizer_dir):
+                print(f"{RED}Error: Tokenizer directory not found: {args.tokenizer_dir}{RESET}")
+                return False
+            found_tok = 0
+            for fname in sorted(os.listdir(args.tokenizer_dir)):
+                fpath = os.path.join(args.tokenizer_dir, fname)
+                if os.path.isfile(fpath) and fname in ALLOWED_TOKENIZER_FILES:
+                    _register_file("tokenizer", fpath, override_name=fname)
+                    found_tok += 1
+            if found_tok == 0:
+                print(f"{RED}Error: No recognized tokenizer files found in {args.tokenizer_dir}{RESET}")
+                return False
+    except FileNotFoundError as exc:
+        print(f"{RED}Error: {exc}{RESET}")
+        return False
+
+    modelfile_options = {}
+    for key in (
+        "num_ctx", "system", "system_prompt", "prompt_prefix", "prompt_postfix",
+        "image_width", "image_height", "n_image_tokens", "img_start", "img_end", "img_content",
+    ):
+        val = getattr(args, key, None)
+        if val is not None and str(val).strip() != "":
+            modelfile_options[key] = val
+    if args.enable_thinking:
+        modelfile_options["enable_thinking"] = True
+
+    init_payload = {
+        "model_name": model_name,
+        "huggingface_path": args.huggingface_path.strip(),
+        "copy_tokenizer_from": args.copy_tokenizer_from.strip(),
+        "overwrite": bool(args.overwrite),
+        "chunk_size": chunk_size,
+        "modelfile_options": modelfile_options,
+        "files": file_specs,
+    }
+
+    upload_id = None
+    try:
+        init_res = requests.post(API_URL + "api/upload/init", json=init_payload, timeout=30)
+        if init_res.status_code not in (200, 201):
+            err_msg = init_res.json().get("error", init_res.text) if init_res.headers.get("content-type", "").startswith("application/json") else init_res.text
+            print(f"{RED}Error initializing upload ({init_res.status_code}): {err_msg}{RESET}")
+            return False
+
+        session = init_res.json()
+        upload_id = session["upload_id"]
+        total_bytes = int(session.get("total_bytes") or sum(f["size"] for f in file_specs))
+        server_chunk_size = int(session.get("chunk_size") or chunk_size)
+
+        print(f"{CYAN}Uploading '{model_name}' ({total_bytes / (1024 * 1024):.2f} MB, {len(file_specs)} file(s))...{RESET}")
+        start_time = time.time()
+        uploaded_total = 0
+
+        for spec in file_specs:
+            fid = f"{spec['role']}:{spec['filename']}"
+            fpath, fsize = file_paths[fid]
+            offset = 0
+            with open(fpath, "rb") as fh:
+                while offset < fsize:
+                    fh.seek(offset)
+                    chunk = fh.read(server_chunk_size)
+                    if not chunk:
+                        break
+                    sent_ok = False
+                    last_err = None
+                    for attempt in range(1, 4):
+                        try:
+                            res = requests.put(
+                                API_URL + f"api/upload/{upload_id}/chunk",
+                                params={"file": fid, "offset": offset},
+                                data=chunk,
+                                headers={"Content-Type": "application/octet-stream"},
+                                timeout=600,
+                            )
+                            if res.status_code == 200:
+                                body = res.json()
+                                offset = int(body.get("received_bytes", offset + len(chunk)))
+                                uploaded_total = int(body.get("uploaded_bytes", uploaded_total + len(chunk)))
+                                sent_ok = True
+                                break
+                            last_err = f"HTTP {res.status_code}: {res.text}"
+                        except requests.RequestException as exc:
+                            last_err = str(exc)
+                        time.sleep(attempt)
+
+                    if not sent_ok:
+                        raise RuntimeError(f"Chunk upload failed for '{spec['filename']}': {last_err}")
+
+                    elapsed = max(0.001, time.time() - start_time)
+                    speed_mb = (uploaded_total / (1024 * 1024)) / elapsed
+                    pct = min(100, int((uploaded_total / total_bytes) * 100)) if total_bytes > 0 else 100
+                    sys.stdout.write(
+                        f"\r  [{pct:3d}%] {uploaded_total / (1024 * 1024):.1f} / {total_bytes / (1024 * 1024):.1f} MB ({speed_mb:.1f} MB/s)   "
+                    )
+                    sys.stdout.flush()
+
+        sys.stdout.write("\n")
+        complete_res = requests.post(API_URL + f"api/upload/{upload_id}/complete", timeout=120)
+        if complete_res.status_code != 200:
+            err_msg = complete_res.json().get("error", complete_res.text) if complete_res.headers.get("content-type", "").startswith("application/json") else complete_res.text
+            print(f"{RED}Error finalizing upload ({complete_res.status_code}): {err_msg}{RESET}")
+            return False
+
+        result = complete_res.json()
+        print(
+            f"{GREEN}{BOLD}Model '{result.get('model', model_name)}' uploaded successfully! "
+            f"(format={result.get('format')}, tokenizer={result.get('tokenizer_source')}){RESET}"
+        )
+        return True
+
+    except KeyboardInterrupt:
+        print(f"\n{YELLOW}Upload interrupted. Cleaning up staged session {upload_id}...{RESET}")
+        if upload_id:
+            try:
+                requests.delete(API_URL + f"api/upload/{upload_id}", timeout=10)
+            except requests.RequestException:
+                pass
+        return False
+    except Exception as exc:
+        print(f"\n{RED}Upload error: {exc}{RESET}")
+        if upload_id:
+            try:
+                requests.delete(API_URL + f"api/upload/{upload_id}", timeout=10)
+            except requests.RequestException:
+                pass
+        return False
+
+
 def main():
     global PORT, API_URL
 
@@ -650,7 +852,10 @@ def main():
     
     elif command == "pull":
         pull_model(sys.argv[2] if len(sys.argv) > 2 else "")
-    
+
+    elif command == "upload":
+        upload_model(sys.argv[2:])
+
     elif command == "info":
         if len(sys.argv) < 3:
             print(f"{RED}Error: You must specify the model name.{RESET}")

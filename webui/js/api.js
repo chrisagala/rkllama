@@ -190,3 +190,45 @@ export async function abortInferenceApi(modelName) {
     // Best-effort server-side abort; ignore network failure
   }
 }
+
+export async function initUploadApi(payload) {
+  return requestJson('/api/upload/init', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload)
+  });
+}
+
+export async function uploadChunkApi(uploadId, fileId, offset, blob, signal) {
+  const qs = new URLSearchParams({
+    file: fileId,
+    offset: String(offset)
+  });
+  return requestJson(`/api/upload/${encodeURIComponent(uploadId)}/chunk?${qs.toString()}`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/octet-stream' },
+    body: blob,
+    signal
+  });
+}
+
+export async function completeUploadApi(uploadId) {
+  return requestJson(`/api/upload/${encodeURIComponent(uploadId)}/complete`, {
+    method: 'POST'
+  });
+}
+
+export async function getUploadSessionApi(uploadId) {
+  return requestJson(`/api/upload/${encodeURIComponent(uploadId)}`);
+}
+
+export async function listUploadSessionsApi() {
+  const data = await requestJson('/api/upload/sessions');
+  return Array.isArray(data.sessions) ? data.sessions : [];
+}
+
+export async function cancelUploadApi(uploadId) {
+  return requestJson(`/api/upload/${encodeURIComponent(uploadId)}`, {
+    method: 'DELETE'
+  });
+}
